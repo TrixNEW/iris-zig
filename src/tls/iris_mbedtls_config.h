@@ -22,11 +22,15 @@
 #define MBEDTLS_THREADING_C
 #define MBEDTLS_THREADING_PTHREAD
 
+/* TLS 1.3 needs PSA for its key schedule and key exchange. Record
+ * protection deliberately does not use it (no MBEDTLS_USE_PSA_CRYPTO): the
+ * PSA path re-keys AES-GCM for every record and takes the process-wide key
+ * store lock, which costs per-message CPU and serializes loops running on
+ * different threads. Each connection keeps its own keyed cipher contexts. */
 #define MBEDTLS_PSA_CRYPTO_C
-#define MBEDTLS_USE_PSA_CRYPTO
 #define MBEDTLS_PSA_CRYPTO_EXTERNAL_RNG
-/* Every TLS 1.3 connection holds its traffic keys in the key store, so the
- * default fixed slot count would cap concurrent connections. */
+/* Handshakes still create transient keys in the key store; without a fixed
+ * slot count concurrent handshakes are not capped by it. */
 #define MBEDTLS_PSA_KEY_STORE_DYNAMIC
 
 #define MBEDTLS_AES_C
@@ -80,5 +84,10 @@
 #define MBEDTLS_SSL_KEEP_PEER_CERTIFICATE
 #define MBEDTLS_SSL_SERVER_NAME_INDICATION
 #define MBEDTLS_SSL_ALL_ALERT_MESSAGES
+/* AES-GCM first: it runs on AES-NI/PCLMUL or ARMv8 crypto instructions,
+ * while Mbed TLS's ChaCha20-Poly1305 (its default first choice) is portable
+ * C at a fraction of the speed. ChaCha20 stays for peers that prefer it. */
+#define MBEDTLS_SSL_CIPHERSUITES \
+    MBEDTLS_TLS1_3_AES_128_GCM_SHA256, MBEDTLS_TLS1_3_AES_256_GCM_SHA384, MBEDTLS_TLS1_3_CHACHA20_POLY1305_SHA256
 /* Default 16 KiB records: a smaller limit would need record_size_limit
  * negotiation to interoperate with other TLS stacks. */
