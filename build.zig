@@ -76,6 +76,15 @@ pub fn build(b: *std.Build) void {
     c_run.expectStdOutEqual("c abi ok\n");
     test_step.dependOn(&c_run.step);
 
+    // Needs python3 and the openssl CLI.
+    const interop_step = b.step("interop", "Run interop tests against Python ssl (OpenSSL)");
+    const interop_peer = cProgram(b, "interop-peer", "tests/interop/peer.c", static_lib, target, optimize, sanitize_thread);
+    const interop_run = b.addSystemCommand(&.{"python3"});
+    interop_run.addFileArg(b.path("tests/interop/interop.py"));
+    interop_run.addArtifactArg(interop_peer);
+    interop_run.has_side_effects = true;
+    interop_step.dependOn(&interop_run.step);
+
     const examples_step = b.step("examples", "Build and run the examples");
     const zig_echo = b.addExecutable(.{ .name = "echo-zig", .root_module = b.createModule(.{
         .root_source_file = b.path("examples/echo.zig"),
