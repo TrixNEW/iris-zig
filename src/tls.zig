@@ -356,8 +356,13 @@ pub const Session = struct {
     }
 };
 
+comptime {
+    // Hidden so a shared library exports only the Iris API.
+    @export(&externalRandom, .{ .name = "mbedtls_psa_external_get_random", .visibility = .hidden });
+}
+
 /// Randomness for PSA crypto, and through it for all of Mbed TLS.
-export fn mbedtls_psa_external_get_random(
+fn externalRandom(
     _: ?*anyopaque,
     output: [*]u8,
     output_size: usize,

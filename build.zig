@@ -4,8 +4,8 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const sanitize_thread = b.option(bool, "sanitize-thread", "Build with ThreadSanitizer") orelse false;
+    const mbedtls: Mbedtls = .init(b, target, optimize, sanitize_thread);
 
-    const mbedtls = buildMbedtls(b, target, optimize, sanitize_thread);
     const iris = b.addModule("iris", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -16,7 +16,38 @@ pub fn build(b: *std.Build) void {
     iris.addImport("mbedtls", mbedtls.bindings);
     iris.linkLibrary(mbedtls.library);
 
-    const test_step = b.step("test", "Run unit and integration tests");
+    // The C libraries carry their own copy of Mbed TLS with hidden symbols,
+    // so libiris.a and libiris.so are self-contained.
+    const header = b.addTranslateC(.{ .root_source_file = b.path("include/iris.h"), .target = target, .optimize = optimize });
+    var libs: [2]*std.Build.Step.Compile = undefined;
+    for (&libs, [_]std.builtin.LinkMode{ .static, .dynamic }) |*lib, linkage| {
+        const core = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .pic = true,
+            .sanitize_thread = sanitize_thread,
+        });
+        core.addImport("mbedtls", mbedtls.bindings);
+        const capi = b.createModule(.{
+            .root_source_file = b.path("src/c_api.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .pic = true,
+            .sanitize_thread = sanitize_thread,
+        });
+        capi.addImport("iris", core);
+        capi.addImport("iris_h", header.createModule());
+        mbedtls.addSources(capi, &.{"-fvisibility=hidden"});
+        lib.* = b.addLibrary(.{ .name = "iris", .root_module = capi, .linkage = linkage, .version = .{ .major = 0, .minor = 1, .patch = 0 } });
+        b.installArtifact(lib.*);
+    }
+    const static_lib = libs[0];
+    b.installFile("include/iris.h", "include/iris.h");
+
+    const test_step = b.step("test", "Run unit, integration and C ABI tests");
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = iris })).step);
 
     const integration = b.createModule(.{
@@ -26,50 +57,72 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = sanitize_thread,
     });
     integration.addImport("iris", iris);
-    const integration_tests = b.addRunArtifact(b.addTest(.{ .root_module = integration }));
-    test_step.dependOn(&integration_tests.step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = integration })).step);
+
+    const c_test = cProgram(b, "c-abi-test", "tests/c/abi_test.c", static_lib, target, optimize);
+    const c_run = b.addRunArtifact(c_test);
+    c_run.expectStdOutEqual("c abi ok\n");
+    test_step.dependOn(&c_run.step);
+}
+
+fn cProgram(
+    b: *std.Build,
+    name: []const u8,
+    source: []const u8,
+    lib: *std.Build.Step.Compile,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step.Compile {
+    const module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    module.addCSourceFile(.{ .file = b.path(source), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
+    module.addIncludePath(b.path("include"));
+    module.linkLibrary(lib);
+    return b.addExecutable(.{ .name = name, .root_module = module });
 }
 
 const Mbedtls = struct {
+    upstream: *std.Build.Dependency,
+    config: std.Build.LazyPath,
     library: *std.Build.Step.Compile,
     bindings: *std.Build.Module,
+
+    fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, sanitize_thread: bool) Mbedtls {
+        const upstream = b.dependency("mbedtls", .{});
+        const config = b.path("src/tls");
+        var m: Mbedtls = .{ .upstream = upstream, .config = config, .library = undefined, .bindings = undefined };
+        // Crypto stays optimized in Debug builds so handshakes in tests are not needlessly slow.
+        const module = b.createModule(.{
+            .target = target,
+            .optimize = if (optimize == .debug) .safe else optimize,
+            .link_libc = true,
+            .sanitize_thread = sanitize_thread,
+        });
+        m.addSources(module, &.{});
+        m.library = b.addLibrary(.{ .name = "mbedtls", .root_module = module, .linkage = .static });
+
+        const translate = b.addTranslateC(.{
+            .root_source_file = b.path("src/tls/mbedtls.h"),
+            .target = target,
+            .optimize = optimize,
+        });
+        translate.addIncludePath(upstream.path("include"));
+        translate.addIncludePath(config);
+        translate.defineCMacro("MBEDTLS_CONFIG_FILE", "\"iris_mbedtls_config.h\"");
+        m.bindings = translate.createModule();
+        return m;
+    }
+
+    fn addSources(m: Mbedtls, module: *std.Build.Module, extra_flags: []const []const u8) void {
+        const b = m.upstream.builder;
+        module.addIncludePath(m.upstream.path("include"));
+        module.addIncludePath(m.config);
+        module.addCMacro("MBEDTLS_CONFIG_FILE", "\"iris_mbedtls_config.h\"");
+        var flags: std.ArrayList([]const u8) = .empty;
+        flags.appendSlice(b.allocator, &.{ "-std=c99", "-fno-sanitize=undefined" }) catch @panic("OOM");
+        flags.appendSlice(b.allocator, extra_flags) catch @panic("OOM");
+        module.addCSourceFiles(.{ .root = m.upstream.path("library"), .files = &mbedtls_sources, .flags = flags.items });
+    }
 };
-
-fn buildMbedtls(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    sanitize_thread: bool,
-) Mbedtls {
-    const upstream = b.dependency("mbedtls", .{});
-    const config = b.path("src/tls");
-    // Crypto stays optimized in Debug builds so handshakes in tests are not needlessly slow.
-    const module = b.createModule(.{
-        .target = target,
-        .optimize = if (optimize == .debug) .safe else optimize,
-        .link_libc = true,
-        .sanitize_thread = sanitize_thread,
-    });
-    module.addIncludePath(upstream.path("include"));
-    module.addIncludePath(config);
-    module.addCMacro("MBEDTLS_CONFIG_FILE", "\"iris_mbedtls_config.h\"");
-    module.addCSourceFiles(.{
-        .root = upstream.path("library"),
-        .files = &mbedtls_sources,
-        .flags = &.{ "-std=c99", "-fno-sanitize=undefined" },
-    });
-    const library = b.addLibrary(.{ .name = "mbedtls", .root_module = module, .linkage = .static });
-
-    const translate = b.addTranslateC(.{
-        .root_source_file = b.path("src/tls/mbedtls.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    translate.addIncludePath(upstream.path("include"));
-    translate.addIncludePath(config);
-    translate.defineCMacro("MBEDTLS_CONFIG_FILE", "\"iris_mbedtls_config.h\"");
-    return .{ .library = library, .bindings = translate.createModule() };
-}
 
 /// Every library source; the configuration compiles out what Iris does not use.
 const mbedtls_sources = [_][]const u8{
