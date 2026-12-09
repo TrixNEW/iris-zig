@@ -1,0 +1,271 @@
+//! Hostile and unusual peers against a listening loop, over raw sockets.
+
+const std = @import("std");
+const iris = @import("iris");
+const util = @import("util.zig");
+const Raw = @import("raw.zig");
+const frame = iris.frame;
+const gpa = util.gpa;
+
+/// What the listening side saw. Messages are echoed when `echo` is set.
+var seen: util.Recorder = .{};
+var echo = true;
+
+fn onEvent(loop: *iris.Loop, ev: iris.Event) void {
+    if (ev == .message and echo) _ = loop.send(ev.message.conn, ev.message.data) catch {};
+    seen.record(ev) catch @panic("oom");
+}
+
+const Fixture = struct {
+    dir: util.TmpDir,
+    path_buf: [128]u8 = undefined,
+    path: [:0]const u8 = undefined,
+    loop: *iris.Loop,
+
+    fn init(options: iris.Options, conn: iris.ConnOptions) !*Fixture {
+        const f = try gpa.create(Fixture);
+        errdefer gpa.destroy(f);
+        f.* = .{ .dir = try util.TmpDir.init(), .loop = undefined };
+        f.path = f.dir.join(&f.path_buf, "p.sock");
+        f.loop = try iris.Loop.init(gpa, options);
+        _ = try f.loop.listen(.{ .endpoint = .{ .unix = f.path }, .security = .{ .unix = .{} }, .conn = conn });
+        seen = .{};
+        echo = true;
+        Raw.on_event = onEvent;
+        return f;
+    }
+
+    fn deinit(f: *Fixture) void {
+        f.loop.deinit();
+        f.dir.deinit();
+        seen.deinit();
+        gpa.destroy(f);
+    }
+
+    /// A raw peer that completed the preface exchange.
+    fn open(f: *Fixture) !Raw {
+        const r = try Raw.connectUnix(f.path);
+        errdefer r.deinit();
+        try r.preface(f.loop);
+        var p: [frame.preface_len]u8 = undefined;
+        try r.readExact(f.loop, &p);
+        _ = try frame.Preface.decode(&p);
+        return r;
+    }
+
+    fn lastClose(f: *Fixture) ?iris.CloseReason {
+        _ = f;
+        if (seen.closed.items.len == 0) return null;
+        return seen.closed.items[seen.closed.items.len - 1].reason;
+    }
+};
+
+fn expectClosedWith(f: *Fixture, r: Raw, reason: iris.CloseReason) !void {
+    _ = try r.waitClosed(f.loop, 3000);
+    const deadline = util.now() + 3 * std.time.ns_per_s;
+    while (f.lastClose() == null and util.now() < deadline) Raw.drive(f.loop);
+    try std.testing.expectEqual(@as(?iris.CloseReason, reason), f.lastClose());
+}
+
+test "fragmented and coalesced frames" {
+    const f = try Fixture.init(.{}, .{});
+    defer f.deinit();
+    const r = try f.open();
+    defer r.deinit();
+
+    // Two messages and a ping, one byte per write.
+    var buf: [64]u8 = undefined;
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    try stream.appendSlice(gpa, Raw.frameBytes(&buf, .data, "hello"));
+    try stream.appendSlice(gpa, Raw.frameBytes(&buf, .ping, "12345678"));
+    try stream.appendSlice(gpa, Raw.frameBytes(&buf, .data, ""));
+    try stream.appendSlice(gpa, Raw.frameBytes(&buf, .data, "world"));
+    for (stream.items) |b| {
+        try r.write(f.loop, &.{b});
+        Raw.drive(f.loop);
+    }
+    var payload: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("hello", try r.readData(f.loop, &payload));
+    try std.testing.expectEqualStrings("", try r.readData(f.loop, &payload));
+    try std.testing.expectEqualStrings("world", try r.readData(f.loop, &payload));
+
+    // A burst of 1000 frames in one write.
+    stream.clearRetainingCapacity();
+    for (0..1000) |i| {
+        var msg: [8]u8 = undefined;
+        std.mem.writeInt(u64, &msg, i, .big);
+        try stream.appendSlice(gpa, Raw.frameBytes(&buf, .data, &msg));
+    }
+    try r.write(f.loop, stream.items);
+    for (0..1000) |i| {
+        const got = try r.readData(f.loop, &payload);
+        try std.testing.expectEqual(@as(u64, i), std.mem.readInt(u64, got[0..8], .big));
+    }
+    try std.testing.expectEqual(@as(usize, 1003), seen.messages.items.len);
+}
+
+test "ping is answered with the latest pong only" {
+    const f = try Fixture.init(.{}, .{});
+    defer f.deinit();
+    const r = try f.open();
+    defer r.deinit();
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    var buf: [16]u8 = undefined;
+    for (0..5000) |i| {
+        var p: [8]u8 = undefined;
+        std.mem.writeInt(u64, &p, i, .big);
+        try stream.appendSlice(gpa, Raw.frameBytes(&buf, .ping, &p));
+    }
+    try r.write(f.loop, stream.items);
+    for (0..20) |_| Raw.drive(f.loop);
+    // Far fewer pongs than pings, and the last one echoes the last ping.
+    var payload: [8]u8 = undefined;
+    var pongs: usize = 0;
+    var last: u64 = 0;
+    while (last != 4999) {
+        const h = try r.readFrame(f.loop, &payload);
+        if (h.type != .pong) continue;
+        pongs += 1;
+        last = std.mem.readInt(u64, &payload, .big);
+    }
+    try std.testing.expect(pongs < 5000);
+    try std.testing.expectEqual(@as(usize, 1), seen.opened.items.len);
+    try std.testing.expect(f.loop.queued(seen.opened.items[0]).? <= 64);
+}
+
+test "extension frames are skipped without buffering" {
+    const f = try Fixture.init(.{}, .{ .max_message = 16 });
+    defer f.deinit();
+    const r = try f.open();
+    defer r.deinit();
+    // 100 KB extension frame, larger than any message limit.
+    var h: [4]u8 = undefined;
+    frame.writeHeader(&h, @enumFromInt(0x90), 100_000);
+    try r.write(f.loop, &h);
+    const junk: [1000]u8 = @splat(0xAB);
+    for (0..100) |_| try r.write(f.loop, &junk);
+    try r.sendFrame(f.loop, .data, "after");
+    var payload: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("after", try r.readData(f.loop, &payload));
+    try std.testing.expect(f.loop.getStats().buffer_bytes <= 64 << 10);
+}
+
+test "malformed input closes the connection" {
+    const Case = struct { bytes: []const u8, reason: iris.CloseReason };
+    const cases = [_]Case{
+        .{ .bytes = "\x05\x00\x00\x00", .reason = .protocol_error }, // unknown type
+        .{ .bytes = "\x01\x00\x00\x07abcdefg", .reason = .protocol_error }, // short ping
+        .{ .bytes = "\x04\x00\x00\x03abc", .reason = .protocol_error }, // long close
+        .{ .bytes = "\x00\x00\x01\x00", .reason = .message_too_large }, // over max_message
+        .{ .bytes = "\x03\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x05", .reason = .protocol_error }, // ack beyond sent
+        .{ .bytes = "\x00\x00\x00\x09abc", .reason = .peer_eof }, // truncated by EOF
+    };
+    for (cases) |case| {
+        const f = try Fixture.init(.{}, .{ .max_message = 255 });
+        defer f.deinit();
+        const r = try f.open();
+        defer r.deinit();
+        try r.write(f.loop, case.bytes);
+        if (case.reason == .peer_eof) {
+            _ = std.os.linux.shutdown(r.fd, std.os.linux.SHUT.WR);
+        }
+        try expectClosedWith(f, r, case.reason);
+    }
+}
+
+test "bad preface and version mismatch are refused before opening" {
+    for ([_][]const u8{
+        "HTTP/1.1 200",
+        "IRIS\x02\x03\x00\x00\x00\x00\x01\x00",
+        "IRIS\x01\x01\x00\x00\x00\x00\x00\x00",
+    }) |bytes| {
+        const f = try Fixture.init(.{}, .{});
+        defer f.deinit();
+        const r = try Raw.connectUnix(f.path);
+        defer r.deinit();
+        try r.write(f.loop, bytes);
+        _ = try r.waitClosed(f.loop, 3000);
+        Raw.drive(f.loop);
+        try std.testing.expectEqual(@as(usize, 0), seen.opened.items.len);
+        try std.testing.expectEqual(@as(usize, 0), seen.closed.items.len);
+        try std.testing.expectEqual(@as(u32, 0), f.loop.connectionCount());
+    }
+}
+
+test "slow and silent peers hit their deadlines" {
+    const options: iris.Options = .{ .sweep_interval_ms = 10 };
+    // Silent before the preface.
+    {
+        const f = try Fixture.init(options, .{ .handshake_timeout_ms = 100 });
+        defer f.deinit();
+        const r = try Raw.connectUnix(f.path);
+        defer r.deinit();
+        _ = try r.waitClosed(f.loop, 3000);
+        try std.testing.expectEqual(@as(u64, 1), f.loop.getStats().timeouts);
+    }
+    // A frame that never finishes, even while bytes trickle in.
+    {
+        const f = try Fixture.init(options, .{ .frame_timeout_ms = 150 });
+        defer f.deinit();
+        const r = try f.open();
+        defer r.deinit();
+        try r.write(f.loop, "\x00\x00\x00\x20");
+        const start = util.now();
+        while (util.now() - start < 100 * std.time.ns_per_ms) {
+            r.write(f.loop, "x") catch break;
+            for (0..10) |_| Raw.drive(f.loop);
+        }
+        try expectClosedWith(f, r, .frame_timeout);
+    }
+    // Opens, then never answers pings.
+    {
+        const f = try Fixture.init(options, .{ .heartbeat_ms = 30, .idle_timeout_ms = 120 });
+        defer f.deinit();
+        const r = try f.open();
+        defer r.deinit();
+        try expectClosedWith(f, r, .idle_timeout);
+    }
+}
+
+test "peer EOF without close frame is reported" {
+    const f = try Fixture.init(.{}, .{});
+    defer f.deinit();
+    const r = try f.open();
+    try r.sendFrame(f.loop, .data, "last words");
+    r.deinit();
+    const deadline = util.now() + 3 * std.time.ns_per_s;
+    while (f.lastClose() == null and util.now() < deadline) Raw.drive(f.loop);
+    try std.testing.expectEqual(@as(?iris.CloseReason, .peer_eof), f.lastClose());
+    try std.testing.expectEqual(@as(usize, 1), seen.messages.items.len);
+    try std.testing.expectEqual(@as(u64, 1), seen.closed.items[0].delivery.received);
+}
+
+test "unauthorized unix peers never reach the application" {
+    var dir = try util.TmpDir.init();
+    defer dir.deinit();
+    var buf: [128]u8 = undefined;
+    const path = dir.join(&buf, "deny.sock");
+    const loop = try iris.Loop.init(gpa, .{});
+    defer loop.deinit();
+    const other = std.os.linux.geteuid() +% 1;
+    _ = try loop.listen(.{ .endpoint = .{ .unix = path }, .security = .{ .unix = .{ .uids = &.{other} } } });
+    seen = .{};
+    defer seen.deinit();
+    Raw.on_event = onEvent;
+    const r = try Raw.connectUnix(path);
+    defer r.deinit();
+    try r.preface(loop);
+    _ = try r.waitClosed(loop, 3000);
+    try std.testing.expectEqual(@as(usize, 0), seen.opened.items.len);
+    try std.testing.expectEqual(@as(u64, 1), loop.getStats().auth_failures);
+
+    // The client side checks the server's credentials too.
+    const open = try loop.listen(.{ .endpoint = .{ .unix = dir.join(&buf, "open.sock") }, .security = .{ .unix = .{} } });
+    _ = open;
+    try std.testing.expectError(error.Unauthorized, loop.connect(.{
+        .endpoint = .{ .unix = dir.join(&buf, "open.sock") },
+        .security = .{ .unix = .{ .uids = &.{other} } },
+    }));
+}

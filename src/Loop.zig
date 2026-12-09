@@ -1548,7 +1548,8 @@ fn transportReason(e: linux.E) CloseReason {
 }
 
 fn onEof(loop: *Loop, c: *Connection) void {
-    if (c.rx.len() > 0 or c.rx_skip > 0) return loop.fail(c, .protocol_error);
+    // A frame cut short is what a crashed or aborting peer leaves behind.
+    if (c.rx.len() > 0 or c.rx_skip > 0) return loop.fail(c, .peer_eof);
     c.eof = true;
     if (!c.peer_closed) {
         // The stream ended without a close frame. That only completes a
