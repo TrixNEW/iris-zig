@@ -58,7 +58,8 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = sanitize_thread,
     });
     integration.addImport("iris", iris);
-    const integration_run = b.addRunArtifact(b.addTest(.{ .root_module = integration }));
+    const integration_test = b.addTest(.{ .name = "iris-integration", .root_module = integration });
+    const integration_run = b.addRunArtifact(integration_test);
     test_step.dependOn(&integration_run.step);
     // `zig build fuzz -Doptimize=ReleaseSafe --fuzz` explores the fuzz targets
     // with coverage guidance; Debug builds carry no instrumentation.
@@ -66,10 +67,28 @@ pub fn build(b: *std.Build) void {
     fuzz_step.dependOn(&unit_run.step);
     fuzz_step.dependOn(&integration_run.step);
 
-    const c_test = cProgram(b, "c-abi-test", "tests/c/abi_test.c", static_lib, target, optimize);
+    const c_test = cProgram(b, "c-abi-test", "tests/c/abi_test.c", static_lib, target, optimize, sanitize_thread);
     const c_run = b.addRunArtifact(c_test);
+    // Installs the test programs, e.g. to run them under Valgrind.
+    const test_bin = b.step("test-bin", "Install test executables to zig-out/bin");
+    test_bin.dependOn(&b.addInstallArtifact(integration_test, .{}).step);
+    test_bin.dependOn(&b.addInstallArtifact(c_test, .{}).step);
     c_run.expectStdOutEqual("c abi ok\n");
     test_step.dependOn(&c_run.step);
+
+    const examples_step = b.step("examples", "Build and run the examples");
+    const zig_echo = b.addExecutable(.{ .name = "echo-zig", .root_module = b.createModule(.{
+        .root_source_file = b.path("examples/echo.zig"),
+        .target = target,
+        .optimize = optimize,
+        .sanitize_thread = sanitize_thread,
+        .imports = &.{.{ .name = "iris", .module = iris }},
+    }) });
+    const c_echo = cProgram(b, "echo-c", "examples/echo.c", static_lib, target, optimize, sanitize_thread);
+    for ([_]*std.Build.Step.Compile{ zig_echo, c_echo }) |exe| {
+        examples_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
+        examples_step.dependOn(&b.addRunArtifact(exe).step);
+    }
 }
 
 fn cProgram(
@@ -79,8 +98,9 @@ fn cProgram(
     lib: *std.Build.Step.Compile,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    sanitize_thread: bool,
 ) *std.Build.Step.Compile {
-    const module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    const module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .sanitize_thread = sanitize_thread });
     module.addCSourceFile(.{ .file = b.path(source), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
     module.addIncludePath(b.path("include"));
     module.linkLibrary(lib);
