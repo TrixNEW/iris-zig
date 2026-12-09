@@ -309,7 +309,10 @@ const Connection = struct {
 
     delivery: Delivery = .{},
     ack_sent: u64 = 0,
-    ack_at: i64 = 0,
+    /// When the oldest delivery not yet acknowledged arrived. Timing ACKs
+    /// from deliveries, not from the previous ACK, keeps connections opened
+    /// together from acknowledging in the same sweep forever.
+    unacked_since: i64 = 0,
 
     created: i64,
     last_rx: i64,
@@ -355,6 +358,13 @@ const ack_batch = 32;
 const ack_interval_ns = std.time.ns_per_s;
 /// Pause before retrying accept after descriptor or memory exhaustion.
 const accept_backoff_ns = 100 * std.time.ns_per_ms;
+/// Sweep work per `poll`: checking a connection costs 1; queueing a frame
+/// or failing a connection costs `sweep_write_cost`. A pass that runs out
+/// continues at the next `poll`, so periodic work for many connections
+/// (timer ACKs, pings, timeouts) is interleaved with traffic instead of
+/// stalling it in one burst.
+const sweep_budget = 4096;
+const sweep_write_cost = 64;
 
 gpa: Allocator,
 options: Options,
@@ -382,6 +392,8 @@ budget: u32 = 0,
 handshake_budget: u32 = 0,
 now: i64,
 next_sweep: i64 = std.math.maxInt(i64),
+/// Next slot of the sweep pass in progress.
+sweep_cursor: ?usize = null,
 handshaking: u32 = 0,
 connections: u32 = 0,
 rx_bytes: usize = 0,
@@ -450,7 +462,7 @@ pub fn pollFd(loop: *const Loop) sys.fd_t {
 
 /// Milliseconds until the loop needs `poll` for deadlines, or -1 for none.
 pub fn timeoutMs(loop: *const Loop) i32 {
-    if (loop.ready.head != null or loop.deferred.head != null or loop.event_head < loop.events.items.len) return 0;
+    if (loop.ready.head != null or loop.deferred.head != null or loop.event_head < loop.events.items.len or loop.sweep_cursor != null) return 0;
     if (loop.next_sweep == std.math.maxInt(i64)) return -1;
     const ns = @max(0, loop.next_sweep - sys.now());
     return @intCast(@min(std.math.maxInt(i32), @divFloor(ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
@@ -1206,7 +1218,7 @@ pub fn poll(loop: *Loop, timeout_ms: i32) void {
     while (loop.deferred.pop()) |c| loop.ready.push(c);
 
     var timeout = timeout_ms;
-    if (loop.ready.head != null or loop.event_head < loop.events.items.len) {
+    if (loop.ready.head != null or loop.event_head < loop.events.items.len or loop.sweep_cursor != null) {
         timeout = 0;
     } else if (loop.next_sweep != std.math.maxInt(i64)) {
         const until: i64 = @divFloor(@max(0, loop.next_sweep - loop.now) + std.time.ns_per_ms - 1, std.time.ns_per_ms);
@@ -1218,7 +1230,8 @@ pub fn poll(loop: *Loop, timeout_ms: i32) void {
     loop.now = sys.now();
     for (events[0..n]) |ev| loop.dispatch(ev);
 
-    if (loop.now >= loop.next_sweep) loop.sweep();
+    if (loop.sweep_cursor == null and loop.now >= loop.next_sweep) loop.startSweep();
+    if (loop.sweep_cursor != null) loop.sweep();
     loop.flushDirty();
 }
 
@@ -1438,6 +1451,7 @@ fn frames(loop: *Loop, c: *Connection) ?Event {
                     const payload = c.rx.data()[frame.header_len..total];
                     switch (h.type) {
                         .data => {
+                            if (c.delivery.received == c.ack_sent) c.unacked_since = loop.now;
                             c.delivery.received += 1;
                             loop.stats.messages_received += 1;
                             loop.current = .{ .conn = c, .len = total };
@@ -1618,7 +1632,6 @@ fn flushConn(loop: *Loop, c: *Connection) void {
             std.mem.writeInt(u64, &v, c.delivery.received, .big);
             if (!loop.appendControl(c, .ack, &v)) return;
             c.ack_sent = c.delivery.received;
-            c.ack_at = loop.now;
         }
         if (c.state == .closing and !c.close_queued) {
             var v: [2]u8 = undefined;
@@ -1747,15 +1760,24 @@ fn scheduleSweep(loop: *Loop, at: i64) void {
     if (rounded < loop.next_sweep) loop.next_sweep = rounded;
 }
 
-/// Checks every connection's deadlines. Runs at most once per sweep
-/// interval, and only while connections exist.
+/// Starts a pass over every connection's deadlines. Passes start at most
+/// once per sweep interval, and only while connections exist.
+fn startSweep(loop: *Loop) void {
+    loop.next_sweep = std.math.maxInt(i64);
+    loop.sweep_cursor = 0;
+    if (loop.listeners_paused) loop.resumeListeners();
+}
+
+/// Continues the pass in progress within the per-poll budget.
 fn sweep(loop: *Loop) void {
     const now = loop.now;
     const interval = @as(i64, loop.options.sweep_interval_ms) * std.time.ns_per_ms;
-    loop.next_sweep = std.math.maxInt(i64);
-    if (loop.listeners_paused) loop.resumeListeners();
-    for (loop.slots.items) |slot| {
-        const c = switch (slot.ptr) {
+    var budget: u32 = sweep_budget;
+    var i = loop.sweep_cursor.?;
+    defer loop.sweep_cursor = if (i < loop.slots.items.len) i else null;
+    while (i < loop.slots.items.len and budget >= sweep_write_cost) : (i += 1) {
+        budget -= 1;
+        const c = switch (loop.slots.items[i].ptr) {
             .conn => |c| c,
             .listener => |l| {
                 if (!l.registered and l.retry_at != 0) loop.scheduleSweep(l.retry_at);
@@ -1768,42 +1790,48 @@ fn sweep(loop: *Loop) void {
             .closed => continue,
             .connecting, .handshake, .preface => {
                 if (now - c.created >= @as(i64, c.opts.handshake_timeout_ms) * ms) {
+                    budget -|= sweep_write_cost;
                     loop.fail(c, .handshake_timeout);
                     continue;
                 }
             },
             .open, .closing => {
                 if (c.state == .closing and now >= c.drain_deadline) {
+                    budget -|= sweep_write_cost;
                     loop.fail(c, .drain_timeout);
                     continue;
                 }
                 if (c.partial_since != 0 and now - c.partial_since >= @as(i64, c.opts.frame_timeout_ms) * ms) {
+                    budget -|= sweep_write_cost;
                     loop.fail(c, .frame_timeout);
                     continue;
                 }
                 if (c.tx.len() > 0 and now - c.last_tx >= @as(i64, c.opts.write_timeout_ms) * ms) {
+                    budget -|= sweep_write_cost;
                     loop.fail(c, .write_timeout);
                     continue;
                 }
                 if (c.state == .open) {
                     const quiet = now - c.last_rx;
                     if (c.opts.idle_timeout_ms != 0 and quiet >= c.idleTimeoutNs()) {
-                        loop.fail(c, .idle_timeout);
+                        budget -|= sweep_write_cost;
+                    loop.fail(c, .idle_timeout);
                         continue;
                     }
                     if (c.opts.heartbeat_ms != 0 and quiet >= @as(i64, c.opts.heartbeat_ms) * ms and !c.ping_out) {
                         var payload: [8]u8 = undefined;
                         std.mem.writeInt(i64, &payload, now, .big);
+                        budget -|= sweep_write_cost;
                         if (!loop.appendControl(c, .ping, &payload)) continue;
                         c.ping_out = true;
                         loop.dirty.push(c);
                     }
-                    if (c.delivery.received != c.ack_sent and now - c.ack_at >= ack_interval_ns) {
+                    if (c.delivery.received != c.ack_sent and now - c.unacked_since >= ack_interval_ns) {
                         var v: [8]u8 = undefined;
                         std.mem.writeInt(u64, &v, c.delivery.received, .big);
+                        budget -|= sweep_write_cost;
                         if (!loop.appendControl(c, .ack, &v)) continue;
                         c.ack_sent = c.delivery.received;
-                        c.ack_at = now;
                         loop.dirty.push(c);
                     }
                 }

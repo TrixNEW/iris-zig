@@ -106,3 +106,54 @@ test "unix echo preserves order, content and delivery accounting" {
     try std.testing.expectEqual(@as(u64, count), e.server_closed.?.delivery.acknowledged);
     try std.testing.expectEqual(@as(u32, 0), loop.connectionCount());
 }
+
+test "quiet connections are acknowledged by the sweep, across budget-limited passes" {
+    var dir = try util.TmpDir.init();
+    defer dir.deinit();
+    var path_buf: [128]u8 = undefined;
+    const path = dir.join(&path_buf, "ack.sock");
+
+    const loop = try iris.Loop.init(gpa, .{});
+    defer loop.deinit();
+    _ = try loop.listen(.{ .endpoint = .{ .unix = path }, .security = .{ .unix = .{} } });
+    // More timer ACKs than one poll's sweep budget allows.
+    const n = 300;
+    var clients: [n]iris.Conn = undefined;
+    for (&clients, 0..) |*c, i| c.* = try loop.connect(.{ .endpoint = .{ .unix = path }, .security = .{ .unix = .{} }, .user = i + 1 });
+
+    const State = struct {
+        opened: usize = 0,
+        received: usize = 0,
+        fn handle(s: *@This(), _: *iris.Loop, ev: iris.Event) !void {
+            switch (ev) {
+                .opened => s.opened += 1,
+                .message => s.received += 1,
+                .closed => return error.UnexpectedClose,
+                .writable => {},
+            }
+        }
+        fn allOpen(s: *@This()) bool {
+            return s.opened == 2 * n;
+        }
+        fn allReceived(s: *@This()) bool {
+            return s.received == n;
+        }
+    };
+    var s: State = .{};
+    try util.runUntil(loop, &s, State.handle, State.allOpen, 5000);
+    for (clients) |c| _ = try loop.send(c, "one");
+    try util.runUntil(loop, &s, State.handle, State.allReceived, 5000);
+
+    const Acked = struct {
+        loop: *iris.Loop,
+        clients: []const iris.Conn,
+        fn handle(_: @This(), _: *iris.Loop, ev: iris.Event) !void {
+            if (ev == .closed) return error.UnexpectedClose;
+        }
+        fn done(a: @This()) bool {
+            for (a.clients) |c| if (a.loop.delivery(c).?.acknowledged != 1) return false;
+            return true;
+        }
+    };
+    try util.runUntil(loop, Acked{ .loop = loop, .clients = &clients }, Acked.handle, Acked.done, 3000);
+}
