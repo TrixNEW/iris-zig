@@ -1,0 +1,21 @@
+.{
+    .name = .iris,
+    .version = "0.1.0",
+    .fingerprint = 0x4d2c2bc31f8eabdc,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .mbedtls = .{
+            .url = "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/mbedtls-3.6.7.tar.gz",
+            .hash = "N-V-__8AALrvlQKVtYlvv9dpBnbrJfdwR_F0wAgwsvZhAF1Y",
+        },
+    },
+    .paths = .{
+        "LICENSE",
+        "NOTICE",
+        "README.md",
+        "build.zig",
+        "build.zig.zon",
+        "include",
+        "src",
+    },
+}

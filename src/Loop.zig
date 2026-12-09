@@ -1,0 +1,1796 @@
+//! A single-threaded event loop owning listeners and connections.
+//!
+//! Every method except `wake` must be called from one thread at a time (the
+//! loop's owner); nothing is locked. Run one loop per core for parallelism
+//! and share listening sockets between loops (see `ListenOptions.endpoint`).
+//!
+//! The application drives the loop: `poll` waits for readiness, deadlines
+//! and the wakeup handle, and flushes queued sends; `next` then yields
+//! events until it returns null. Call `next` until null after every `poll`.
+
+const std = @import("std");
+const linux = std.os.linux;
+const Allocator = std.mem.Allocator;
+const sys = @import("sys.zig");
+const frame = @import("frame.zig");
+const tls = @import("tls.zig");
+const unix = @import("unix.zig");
+const Buffer = @import("Buffer.zig");
+const IpAddress = std.Io.net.IpAddress;
+
+const Loop = @This();
+const log = std.log.scoped(.iris);
+
+/// A connection handle. Stale handles are detected, never reused.
+pub const Conn = enum(u64) { _ };
+/// A listener handle.
+pub const Listener = enum(u64) { _ };
+
+pub const Options = struct {
+    /// Connections this loop holds at once, open or not. At the limit,
+    /// listeners stop accepting until a connection closes.
+    max_connections: u32 = 16384,
+    /// Accepted connections still in TLS handshake or preface exchange.
+    max_handshakes: u32 = 1024,
+    /// Events `next` returns per `poll`, bounding the work one iteration
+    /// does before timers and new readiness are looked at again.
+    max_events_per_poll: u32 = 4096,
+    /// Size of pooled buffers; larger messages get dedicated buffers.
+    buffer_size: u32 = 16 << 10,
+    /// Idle pooled buffers kept for reuse.
+    pooled_buffers: u32 = 1024,
+    /// Bytes queued for sending across all connections before every send
+    /// is refused with `error.WouldBlock`.
+    max_send_queue_bytes: usize = 512 << 20,
+    /// Receive buffer memory across all connections. Connections that would
+    /// exceed it stop reading until memory is released.
+    max_receive_buffer_bytes: usize = 512 << 20,
+    /// How often deadlines and heartbeats are checked.
+    sweep_interval_ms: u32 = 100,
+    /// Connections accepted per listener per `poll`.
+    accept_batch: u32 = 64,
+};
+
+pub const ConnOptions = struct {
+    /// Largest message accepted from the peer, at most `frame.max_payload`.
+    max_message: u32 = 1 << 20,
+    /// Sends are refused once this many bytes are queued...
+    send_high_watermark: u32 = 256 << 10,
+    /// ...and a `writable` event follows once the queue drains to this.
+    send_low_watermark: u32 = 64 << 10,
+    /// From creation until the session is open (TLS and preface included).
+    handshake_timeout_ms: u32 = 10_000,
+    /// Close when nothing arrives for this long; 0 disables.
+    idle_timeout_ms: u32 = 45_000,
+    /// Send a ping when nothing arrived for this long; 0 disables.
+    heartbeat_ms: u32 = 15_000,
+    /// Longest time a frame may take to arrive once it has started.
+    frame_timeout_ms: u32 = 30_000,
+    /// Close when queued data makes no progress for this long.
+    write_timeout_ms: u32 = 30_000,
+    /// Longest graceful close before the connection is aborted.
+    drain_timeout_ms: u32 = 5_000,
+    tcp_nodelay: bool = true,
+    /// TCP keepalive probe timing in seconds; idle 0 disables keepalive.
+    tcp_keepalive_idle_s: u32 = 30,
+    tcp_keepalive_interval_s: u32 = 10,
+    tcp_keepalive_count: u32 = 3,
+    /// Kernel socket buffer sizes; 0 keeps the system default.
+    send_buffer_bytes: u32 = 0,
+    receive_buffer_bytes: u32 = 0,
+
+    fn validate(o: ConnOptions) error{InvalidOptions}!void {
+        if (o.max_message == 0 or o.max_message > frame.max_payload) return error.InvalidOptions;
+        if (o.send_high_watermark == 0 or o.send_low_watermark > o.send_high_watermark) return error.InvalidOptions;
+        if (o.handshake_timeout_ms == 0 or o.frame_timeout_ms == 0 or o.write_timeout_ms == 0 or o.drain_timeout_ms == 0)
+            return error.InvalidOptions;
+    }
+};
+
+/// How peers are authenticated and authorized.
+pub const Security = union(enum) {
+    /// Unix sockets: kernel-reported peer credentials checked against a policy.
+    unix: unix.Policy,
+    /// TCP: mutual TLS 1.3. The context's role must match (server for
+    /// listeners, client for connections).
+    tls: *tls.Context,
+    /// TCP without encryption or authentication. Only for isolated
+    /// benchmarks and tests; never use it on a reachable network.
+    insecure_plaintext,
+};
+
+pub const Endpoint = union(enum) {
+    /// An absolute filesystem path.
+    unix: []const u8,
+    tcp: IpAddress,
+    /// An already listening socket, e.g. another loop's (see
+    /// `listenerFd`) or one passed by a service manager. It is duplicated;
+    /// the caller keeps ownership of the original. Unix paths of inherited
+    /// sockets are not removed.
+    inherit: sys.fd_t,
+};
+
+pub const ListenOptions = struct {
+    endpoint: Endpoint,
+    security: Security,
+    conn: ConnOptions = .{},
+    unix: unix.BindOptions = .{},
+    backlog: u32 = 1024,
+    /// TCP: let several loops bind the same port, each with its own queue.
+    reuse_port: bool = false,
+    /// TCP over IPv6: refuse IPv4-mapped connections.
+    ipv6_only: bool = true,
+};
+
+pub const ConnectOptions = struct {
+    endpoint: Endpoint,
+    security: Security,
+    conn: ConnOptions = .{},
+    /// Initial user data reported with this connection's events.
+    user: u64 = 0,
+};
+
+pub const CloseReason = enum(u8) {
+    /// We closed gracefully and the peer confirmed.
+    local = 0,
+    /// The peer closed gracefully.
+    peer = 1,
+    /// Closed immediately by `close(.abort)` or `deinit`.
+    aborted = 2,
+    /// The stream ended without a close frame.
+    peer_eof = 3,
+    /// The peer reset the connection.
+    reset = 4,
+    io_error = 5,
+    connect_failed = 6,
+    /// TLS failure, including certificate verification.
+    handshake_failed = 7,
+    /// Authenticated, but refused by the authorization policy.
+    unauthorized = 8,
+    /// Malformed or unexpected input from the peer.
+    protocol_error = 9,
+    /// The peer sent a message over the negotiated limit.
+    message_too_large = 10,
+    handshake_timeout = 11,
+    idle_timeout = 12,
+    frame_timeout = 13,
+    write_timeout = 14,
+    drain_timeout = 15,
+    /// No common protocol version.
+    version_mismatch = 16,
+    out_of_memory = 17,
+};
+
+/// Delivery accounting for one connection, in DATA messages. Each side
+/// numbers its messages 1, 2, 3, ... in send order, so `send`'s return
+/// value identifies a message on both ends.
+///
+/// After a close, messages up to `acknowledged` reached the peer
+/// application; messages after `transmitted` never left this process; the
+/// fate of those in between is unknown.
+pub const Delivery = extern struct {
+    /// Messages accepted by `send`.
+    accepted: u64 = 0,
+    /// Messages fully handed to the kernel (or to TLS for encryption).
+    transmitted: u64 = 0,
+    /// Messages the peer application consumed, as reported by the peer.
+    acknowledged: u64 = 0,
+    /// Messages delivered to this application.
+    received: u64 = 0,
+};
+
+pub const Event = union(enum) {
+    /// Authenticated, authorized and ready for messages. Accepted
+    /// connections are unknown to the application before this.
+    opened: struct { conn: Conn, listener: ?Listener, user: u64 },
+    /// `data` stays valid until the next `next` or `poll` call.
+    message: struct { conn: Conn, user: u64, seq: u64, data: []const u8 },
+    /// Sends refused with `error.WouldBlock` will now be accepted.
+    writable: struct { conn: Conn, user: u64 },
+    /// The handle is invalid once the next `next` or `poll` call starts.
+    closed: struct { conn: Conn, user: u64, reason: CloseReason, code: u16, delivery: Delivery },
+};
+
+pub const Peer = union(enum) {
+    unix: sys.ucred,
+    tls: struct { identity: tls.Peer, address: IpAddress },
+    plaintext: IpAddress,
+};
+
+pub const Stats = extern struct {
+    connections: u64 = 0,
+    handshaking: u64 = 0,
+    accepted: u64 = 0,
+    opened: u64 = 0,
+    closed: u64 = 0,
+    rejected: u64 = 0,
+    accept_errors: u64 = 0,
+    auth_failures: u64 = 0,
+    handshake_failures: u64 = 0,
+    protocol_errors: u64 = 0,
+    timeouts: u64 = 0,
+    messages_sent: u64 = 0,
+    messages_received: u64 = 0,
+    bytes_sent: u64 = 0,
+    bytes_received: u64 = 0,
+    send_would_block: u64 = 0,
+    send_queue_bytes: u64 = 0,
+    buffer_bytes: u64 = 0,
+    polls: u64 = 0,
+    wakeups: u64 = 0,
+};
+
+pub const InitError = error{ OutOfMemory, SystemResources };
+
+const State = enum { connecting, handshake, preface, open, closing, closed };
+const Transport = enum { unix, tcp };
+
+const Link = struct {
+    prev: ?*Connection = null,
+    next: ?*Connection = null,
+    linked: bool = false,
+};
+
+fn List(comptime field: []const u8) type {
+    return struct {
+        head: ?*Connection = null,
+        tail: ?*Connection = null,
+
+        const Self = @This();
+
+        fn push(l: *Self, c: *Connection) void {
+            const link = &@field(c, field);
+            if (link.linked) return;
+            link.* = .{ .prev = l.tail, .next = null, .linked = true };
+            if (l.tail) |t| @field(t, field).next = c else l.head = c;
+            l.tail = c;
+        }
+
+        fn remove(l: *Self, c: *Connection) void {
+            const link = &@field(c, field);
+            if (!link.linked) return;
+            if (link.prev) |p| @field(p, field).next = link.next else l.head = link.next;
+            if (link.next) |n| @field(n, field).prev = link.prev else l.tail = link.prev;
+            link.* = .{};
+        }
+
+        fn pop(l: *Self) ?*Connection {
+            const c = l.head orelse return null;
+            l.remove(c);
+            return c;
+        }
+    };
+}
+
+const Connection = struct {
+    handle: u64,
+    fd: sys.fd_t,
+    state: State,
+    transport: Transport,
+    listener: ?Listener,
+    user: u64,
+    opts: ConnOptions,
+    session: ?*tls.Session = null,
+    cred: sys.ucred = undefined,
+    address: ?IpAddress = null,
+
+    rx: Buffer = .{},
+    tx: Buffer = .{},
+    /// Extension frame bytes still to be discarded.
+    rx_skip: u32 = 0,
+    /// Unframed bytes (the preface) at the front of `tx`.
+    tx_prefix: u32 = 0,
+    /// Bytes of the frame at the front of `tx` not yet written.
+    tx_frame_left: u32 = 0,
+    tx_frame_data: bool = false,
+    /// Plaintext length of a TLS write that must be retried unchanged.
+    tls_inflight: u32 = 0,
+    /// Largest DATA payload the peer accepts.
+    peer_max: u32 = 0,
+
+    readable: bool = false,
+    writable: bool = false,
+    paused: bool = false,
+    /// The application has seen this connection (client, or opened).
+    announced: bool = false,
+    send_blocked: bool = false,
+    ping_out: bool = false,
+    pong: ?[frame.ping_len]u8 = null,
+    close_queued: bool = false,
+    peer_closed: bool = false,
+    peer_initiated: bool = false,
+    eof: bool = false,
+    shut_wr: bool = false,
+    close_code: u16 = 0,
+
+    delivery: Delivery = .{},
+    ack_sent: u64 = 0,
+    ack_at: i64 = 0,
+
+    created: i64,
+    last_rx: i64,
+    last_tx: i64,
+    partial_since: i64 = 0,
+    drain_deadline: i64 = 0,
+
+    turn: u32 = 0,
+    ready: Link = .{},
+    dirty: Link = .{},
+    blocked: Link = .{},
+    starved: Link = .{},
+    reap: Link = .{},
+
+    fn idleTimeoutNs(c: *const Connection) i64 {
+        return @as(i64, c.opts.idle_timeout_ms) * std.time.ns_per_ms;
+    }
+};
+
+const ListenerState = struct {
+    handle: u64,
+    fd: sys.fd_t,
+    transport: Transport,
+    security: Security,
+    opts: ConnOptions,
+    bound: ?unix.Bound,
+    registered: bool = false,
+    retry_at: i64 = 0,
+};
+
+const Slot = struct {
+    gen: u32,
+    ptr: union(enum) { free, conn: *Connection, listener: *ListenerState },
+};
+
+const max_wait_events = 256;
+const messages_per_turn = 16;
+/// Unacknowledged deliveries that trigger an ACK at the next flush; fewer
+/// are acknowledged at the next sweep or close.
+const ack_batch = 32;
+/// A quiet connection reports consumed messages at most this often.
+const ack_interval_ns = std.time.ns_per_s;
+/// Pause before retrying accept after descriptor or memory exhaustion.
+const accept_backoff_ns = 100 * std.time.ns_per_ms;
+
+gpa: Allocator,
+options: Options,
+epfd: sys.fd_t,
+wakefd: sys.fd_t,
+woken: std.atomic.Value(bool) = .init(false),
+slots: std.ArrayList(Slot) = .empty,
+free_slots: std.ArrayList(u32) = .empty,
+pool: Buffer.Pool,
+events: std.ArrayList(Event) = .empty,
+event_head: usize = 0,
+ready: List("ready") = .{},
+dirty: List("dirty") = .{},
+blocked: List("blocked") = .{},
+starved: List("starved") = .{},
+reap: List("reap") = .{},
+active: ?*Connection = null,
+/// The message returned last, consumed at the next `next` or `poll`.
+current: ?struct { conn: *Connection, len: u32 } = null,
+/// The connection whose `closed` event was returned last.
+retiring: ?*Connection = null,
+budget: u32 = 0,
+now: i64,
+next_sweep: i64 = std.math.maxInt(i64),
+handshaking: u32 = 0,
+connections: u32 = 0,
+rx_bytes: usize = 0,
+listeners_paused: bool = false,
+stats: Stats = .{},
+
+pub fn init(gpa: Allocator, options: Options) InitError!*Loop {
+    const epfd = switch (sys.epollCreate()) {
+        .ok => |fd| fd,
+        .err => return error.SystemResources,
+    };
+    errdefer sys.close(epfd);
+    const wakefd = switch (sys.eventfd()) {
+        .ok => |fd| fd,
+        .err => return error.SystemResources,
+    };
+    errdefer sys.close(wakefd);
+    if (sys.epollCtl(epfd, linux.EPOLL.CTL_ADD, wakefd, linux.EPOLL.IN | linux.EPOLL.ET, 0) != .SUCCESS)
+        return error.SystemResources;
+
+    const loop = try gpa.create(Loop);
+    errdefer gpa.destroy(loop);
+    loop.* = .{
+        .gpa = gpa,
+        .options = options,
+        .epfd = epfd,
+        .wakefd = wakefd,
+        .pool = try .init(gpa, @max(options.buffer_size, frame.preface_len + frame.header_len + 64), options.pooled_buffers),
+        .now = sys.now(),
+    };
+    errdefer loop.pool.deinit();
+    try loop.events.ensureTotalCapacity(gpa, 64);
+    return loop;
+}
+
+/// Closes every connection and listener immediately, without events, and
+/// frees the loop. Messages not yet transmitted are lost.
+pub fn deinit(loop: *Loop) void {
+    for (loop.slots.items) |slot| switch (slot.ptr) {
+        .free => {},
+        .conn => |c| loop.destroy(c),
+        .listener => |l| loop.destroyListener(l),
+    };
+    loop.slots.deinit(loop.gpa);
+    loop.free_slots.deinit(loop.gpa);
+    loop.events.deinit(loop.gpa);
+    loop.pool.deinit();
+    sys.close(loop.wakefd);
+    sys.close(loop.epfd);
+    loop.gpa.destroy(loop);
+}
+
+/// Interrupts a blocking `poll`. Safe to call from any thread while the
+/// loop exists.
+pub fn wake(loop: *Loop) void {
+    if (loop.woken.swap(true, .acq_rel)) return;
+    const one: u64 = 1;
+    _ = linux.write(loop.wakefd, std.mem.asBytes(&one), 8);
+}
+
+/// The epoll descriptor, readable whenever `poll` has work. For embedding
+/// in another event loop: wait for it (and `timeoutMs`), then `poll(0)`.
+pub fn pollFd(loop: *const Loop) sys.fd_t {
+    return loop.epfd;
+}
+
+/// Milliseconds until the loop needs `poll` for deadlines, or -1 for none.
+pub fn timeoutMs(loop: *const Loop) i32 {
+    if (loop.ready.head != null or loop.event_head < loop.events.items.len) return 0;
+    if (loop.next_sweep == std.math.maxInt(i64)) return -1;
+    const ns = @max(0, loop.next_sweep - sys.now());
+    return @intCast(@min(std.math.maxInt(i32), @divFloor(ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
+}
+
+pub fn getStats(loop: *const Loop) Stats {
+    var s = loop.stats;
+    s.connections = loop.connections;
+    s.handshaking = loop.handshaking;
+    s.buffer_bytes = loop.pool.bytes;
+    return s;
+}
+
+// ---------------------------------------------------------------------------
+// Handles
+
+fn insert(loop: *Loop, ptr: @FieldType(Slot, "ptr")) Allocator.Error!u64 {
+    if (loop.free_slots.pop()) |index| {
+        const slot = &loop.slots.items[index];
+        slot.ptr = ptr;
+        return @as(u64, slot.gen) << 32 | index;
+    }
+    if (loop.slots.items.len >= std.math.maxInt(u32)) return error.OutOfMemory;
+    try loop.free_slots.ensureTotalCapacity(loop.gpa, loop.slots.items.len + 1);
+    const index: u32 = @intCast(loop.slots.items.len);
+    try loop.slots.append(loop.gpa, .{ .gen = 1, .ptr = ptr });
+    return @as(u64, 1) << 32 | index;
+}
+
+fn release(loop: *Loop, handle: u64) void {
+    const index: u32 = @truncate(handle);
+    const slot = &loop.slots.items[index];
+    slot.ptr = .free;
+    slot.gen +%= 1;
+    if (slot.gen == 0) slot.gen = 1;
+    loop.free_slots.appendAssumeCapacity(index);
+}
+
+fn slotFor(loop: *Loop, handle: u64) ?*Slot {
+    const index: u32 = @truncate(handle);
+    if (index >= loop.slots.items.len) return null;
+    const slot = &loop.slots.items[index];
+    if (slot.gen != @as(u32, @truncate(handle >> 32))) return null;
+    return slot;
+}
+
+fn conn(loop: *Loop, handle: Conn) ?*Connection {
+    const slot = loop.slotFor(@intFromEnum(handle)) orelse return null;
+    return switch (slot.ptr) {
+        .conn => |c| c,
+        else => null,
+    };
+}
+
+fn listenerState(loop: *Loop, handle: Listener) ?*ListenerState {
+    const slot = loop.slotFor(@intFromEnum(handle)) orelse return null;
+    return switch (slot.ptr) {
+        .listener => |l| l,
+        else => null,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Listeners
+
+pub const ListenError = error{
+    InvalidOptions,
+    OutOfMemory,
+    SystemResources,
+    AddressInUse,
+    AccessDenied,
+    AddressUnavailable,
+} || unix.BindError;
+
+pub fn listen(loop: *Loop, options: ListenOptions) ListenError!Listener {
+    try options.conn.validate();
+    var bound: ?unix.Bound = null;
+    errdefer if (bound) |*b| b.deinit();
+    var transport: Transport = undefined;
+    const fd_: sys.fd_t = switch (options.endpoint) {
+        .unix => |path| blk: {
+            if (options.security != .unix) return error.InvalidOptions;
+            transport = .unix;
+            var bind_options = options.unix;
+            bind_options.backlog = options.backlog;
+            bound = try unix.bindListener(path, bind_options);
+            break :blk bound.?.fd;
+        },
+        .tcp => |address| blk: {
+            transport = .tcp;
+            try checkTcpSecurity(options.security, .server);
+            break :blk try listenTcp(address, options);
+        },
+        .inherit => |original| blk: {
+            const dup = linux.fcntl(original, linux.F.DUPFD_CLOEXEC, 0);
+            if (linux.errno(dup) != .SUCCESS) return error.SystemResources;
+            const fd_dup: sys.fd_t = @intCast(dup);
+            errdefer sys.close(fd_dup);
+            const fl = linux.fcntl(fd_dup, linux.F.GETFL, 0);
+            if (linux.errno(fl) != .SUCCESS or linux.errno(linux.fcntl(fd_dup, linux.F.SETFL, fl | (1 << @bitOffsetOf(linux.O, "NONBLOCK")))) != .SUCCESS)
+                return error.SystemResources;
+            transport = switch (socketFamily(fd_dup)) {
+                linux.AF.UNIX => .unix,
+                linux.AF.INET, linux.AF.INET6 => .tcp,
+                else => return error.InvalidOptions,
+            };
+            if ((transport == .unix) != (options.security == .unix)) return error.InvalidOptions;
+            if (transport == .tcp) try checkTcpSecurity(options.security, .server);
+            break :blk fd_dup;
+        },
+    };
+    errdefer if (bound == null) sys.close(fd_);
+
+    const l = try loop.gpa.create(ListenerState);
+    errdefer loop.gpa.destroy(l);
+    l.* = .{
+        .handle = 0,
+        .fd = fd_,
+        .transport = transport,
+        .security = options.security,
+        .opts = options.conn,
+        .bound = bound,
+    };
+    l.handle = try loop.insert(.{ .listener = l });
+    errdefer loop.release(l.handle);
+    if (!loop.registerListener(l)) return error.SystemResources;
+    if (options.security == .tls) _ = options.security.tls.acquire();
+    bound = null;
+    return @enumFromInt(l.handle);
+}
+
+fn checkTcpSecurity(security: Security, role: tls.Role) error{InvalidOptions}!void {
+    switch (security) {
+        .unix => return error.InvalidOptions,
+        .tls => |ctx| if (ctx.role != role) return error.InvalidOptions,
+        .insecure_plaintext => {},
+    }
+}
+
+fn socketFamily(fd_: sys.fd_t) u16 {
+    var addr: linux.sockaddr.storage = undefined;
+    var len: linux.socklen_t = @sizeOf(linux.sockaddr.storage);
+    if (linux.errno(linux.getsockname(fd_, @ptrCast(&addr), &len)) != .SUCCESS) return 0;
+    return addr.family;
+}
+
+const SockAddr = extern union {
+    any: linux.sockaddr,
+    in: linux.sockaddr.in,
+    in6: linux.sockaddr.in6,
+    storage: linux.sockaddr.storage,
+
+    fn from(address: IpAddress) struct { addr: SockAddr, len: linux.socklen_t } {
+        var s: SockAddr = .{ .storage = std.mem.zeroes(linux.sockaddr.storage) };
+        switch (address) {
+            .ip4 => |a| {
+                s.in = .{ .port = std.mem.nativeToBig(u16, a.port), .addr = @bitCast(a.bytes) };
+                return .{ .addr = s, .len = @sizeOf(linux.sockaddr.in) };
+            },
+            .ip6 => |a| {
+                s.in6 = .{
+                    .port = std.mem.nativeToBig(u16, a.port),
+                    .flowinfo = a.flow,
+                    .addr = a.bytes,
+                    .scope_id = a.interface.index,
+                };
+                return .{ .addr = s, .len = @sizeOf(linux.sockaddr.in6) };
+            },
+        }
+    }
+
+    fn to(s: *const SockAddr) ?IpAddress {
+        return switch (s.any.family) {
+            linux.AF.INET => .{ .ip4 = .{ .bytes = @bitCast(s.in.addr), .port = std.mem.bigToNative(u16, s.in.port) } },
+            linux.AF.INET6 => .{ .ip6 = .{
+                .bytes = s.in6.addr,
+                .port = std.mem.bigToNative(u16, s.in6.port),
+                .flow = s.in6.flowinfo,
+                .interface = .{ .index = s.in6.scope_id },
+            } },
+            else => null,
+        };
+    }
+};
+
+fn listenTcp(address: IpAddress, options: ListenOptions) ListenError!sys.fd_t {
+    const family: u32 = if (address == .ip4) linux.AF.INET else linux.AF.INET6;
+    const fd_ = switch (sys.socket(family, linux.SOCK.STREAM, linux.IPPROTO.TCP)) {
+        .ok => |f| f,
+        .err => return error.SystemResources,
+    };
+    errdefer sys.close(fd_);
+    _ = sys.setsockoptInt(fd_, linux.SOL.SOCKET, linux.SO.REUSEADDR, 1);
+    if (options.reuse_port and sys.setsockoptInt(fd_, linux.SOL.SOCKET, linux.SO.REUSEPORT, 1) != .SUCCESS)
+        return error.SystemResources;
+    if (address == .ip6) _ = sys.setsockoptInt(fd_, linux.IPPROTO.IPV6, linux.IPV6.V6ONLY, @intFromBool(options.ipv6_only));
+    const sa = SockAddr.from(address);
+    switch (sys.bind(fd_, &sa.addr, sa.len)) {
+        .SUCCESS => {},
+        .ADDRINUSE => return error.AddressInUse,
+        .ACCES, .PERM => return error.AccessDenied,
+        .ADDRNOTAVAIL => return error.AddressUnavailable,
+        else => return error.SystemResources,
+    }
+    if (sys.listen(fd_, options.backlog) != .SUCCESS) return error.SystemResources;
+    return fd_;
+}
+
+fn registerListener(loop: *Loop, l: *ListenerState) bool {
+    if (l.registered) return true;
+    // Exclusive wakeups: a socket shared by several loops wakes one of them.
+    const e = sys.epollCtl(loop.epfd, linux.EPOLL.CTL_ADD, l.fd, linux.EPOLL.IN | linux.EPOLL.EXCLUSIVE, l.handle);
+    l.registered = e == .SUCCESS;
+    return l.registered;
+}
+
+fn unregisterListener(loop: *Loop, l: *ListenerState) void {
+    if (!l.registered) return;
+    _ = sys.epollCtl(loop.epfd, linux.EPOLL.CTL_DEL, l.fd, 0, 0);
+    l.registered = false;
+}
+
+/// Stops accepting and releases the listening socket (removing a Unix
+/// socket path this loop created). Accepted connections are unaffected.
+pub fn closeListener(loop: *Loop, handle: Listener) void {
+    const l = loop.listenerState(handle) orelse return;
+    loop.destroyListener(l);
+}
+
+fn destroyListener(loop: *Loop, l: *ListenerState) void {
+    loop.unregisterListener(l);
+    if (l.bound) |*b| b.deinit() else sys.close(l.fd);
+    if (l.security == .tls) l.security.tls.release();
+    loop.release(l.handle);
+    loop.gpa.destroy(l);
+}
+
+/// The listening socket, for sharing with other loops via
+/// `Endpoint.inherit`. Owned by the listener.
+pub fn listenerFd(loop: *Loop, handle: Listener) ?sys.fd_t {
+    const l = loop.listenerState(handle) orelse return null;
+    return l.fd;
+}
+
+/// The bound TCP address, e.g. to learn the port after binding port 0.
+pub fn listenerAddress(loop: *Loop, handle: Listener) ?IpAddress {
+    const l = loop.listenerState(handle) orelse return null;
+    if (l.transport != .tcp) return null;
+    var sa: SockAddr = undefined;
+    var len: linux.socklen_t = @sizeOf(SockAddr);
+    if (linux.errno(linux.getsockname(l.fd, &sa.any, &len)) != .SUCCESS) return null;
+    return sa.to();
+}
+
+fn atCapacity(loop: *const Loop) bool {
+    return loop.connections >= loop.options.max_connections or loop.handshaking >= loop.options.max_handshakes;
+}
+
+fn acceptFrom(loop: *Loop, l: *ListenerState) void {
+    var n: u32 = 0;
+    while (n < loop.options.accept_batch) : (n += 1) {
+        if (loop.atCapacity()) {
+            loop.unregisterListener(l);
+            loop.listeners_paused = true;
+            return;
+        }
+        var sa: SockAddr = undefined;
+        var len: linux.socklen_t = @sizeOf(SockAddr);
+        const fd_ = switch (sys.accept(l.fd, &sa.any, &len)) {
+            .ok => |f| f,
+            .err => |e| switch (e) {
+                .AGAIN => return,
+                .CONNABORTED, .PROTO, .PERM => continue,
+                .MFILE, .NFILE, .NOBUFS, .NOMEM => {
+                    loop.stats.accept_errors += 1;
+                    loop.unregisterListener(l);
+                    l.retry_at = loop.now + accept_backoff_ns;
+                    loop.listeners_paused = true;
+                    loop.scheduleSweep(l.retry_at);
+                    return;
+                },
+                else => {
+                    loop.stats.accept_errors += 1;
+                    return;
+                },
+            },
+        };
+        loop.stats.accepted += 1;
+        loop.setupAccepted(l, fd_, if (l.transport == .tcp) sa.to() else null);
+    }
+}
+
+/// Takes ownership of `fd_`.
+fn setupAccepted(loop: *Loop, l: *ListenerState, fd_: sys.fd_t, address: ?IpAddress) void {
+    var cred: sys.ucred = undefined;
+    if (l.security == .unix) {
+        cred = switch (sys.peerCred(fd_)) {
+            .ok => |v| v,
+            .err => {
+                sys.close(fd_);
+                loop.stats.rejected += 1;
+                return;
+            },
+        };
+        if (!l.security.unix.allows(cred)) {
+            sys.close(fd_);
+            loop.stats.auth_failures += 1;
+            log.debug("refused unix peer uid={d} gid={d}", .{ cred.uid, cred.gid });
+            return;
+        }
+    }
+    const c = loop.create(fd_, l.transport, l.opts, @enumFromInt(l.handle), 0) catch {
+        sys.close(fd_);
+        loop.stats.rejected += 1;
+        return;
+    };
+    c.cred = cred;
+    c.address = address;
+    loop.handshaking += 1;
+    loop.startSession(c, l.security) catch {
+        loop.destroy(c);
+        loop.stats.rejected += 1;
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Connections
+
+pub const ConnectError = error{
+    InvalidOptions,
+    OutOfMemory,
+    SystemResources,
+    ConnectionRefused,
+    /// The Unix socket path does not exist.
+    NotFound,
+    AccessDenied,
+    /// The Unix socket's owner is not allowed by the policy.
+    Unauthorized,
+    NetworkUnreachable,
+    AddressUnavailable,
+    TooManyConnections,
+};
+
+/// Starts a connection. The result is reported by an `opened` or `closed`
+/// event; sends are refused until `opened`.
+pub fn connect(loop: *Loop, options: ConnectOptions) ConnectError!Conn {
+    try options.conn.validate();
+    if (loop.connections >= loop.options.max_connections) return error.TooManyConnections;
+    var transport: Transport = undefined;
+    var address: ?IpAddress = null;
+    var in_progress = false;
+    const fd_: sys.fd_t = switch (options.endpoint) {
+        .unix => |path| blk: {
+            if (options.security != .unix) return error.InvalidOptions;
+            transport = .unix;
+            const ua = unix.Address.init(path) catch return error.InvalidOptions;
+            const f = switch (sys.socket(linux.AF.UNIX, linux.SOCK.STREAM, 0)) {
+                .ok => |v| v,
+                .err => return error.SystemResources,
+            };
+            errdefer sys.close(f);
+            switch (sys.connect(f, &ua.addr, ua.len)) {
+                .SUCCESS => {},
+                // A full backlog: refuse rather than poll for room.
+                .AGAIN, .CONNREFUSED => return error.ConnectionRefused,
+                .NOENT, .NOTDIR => return error.NotFound,
+                .ACCES, .PERM => return error.AccessDenied,
+                else => return error.SystemResources,
+            }
+            break :blk f;
+        },
+        .tcp => |a| blk: {
+            transport = .tcp;
+            address = a;
+            try checkTcpSecurity(options.security, .client);
+            const family: u32 = if (a == .ip4) linux.AF.INET else linux.AF.INET6;
+            const f = switch (sys.socket(family, linux.SOCK.STREAM, linux.IPPROTO.TCP)) {
+                .ok => |v| v,
+                .err => return error.SystemResources,
+            };
+            errdefer sys.close(f);
+            applyTcpOptions(f, options.conn);
+            const sa = SockAddr.from(a);
+            switch (sys.connect(f, &sa.addr, sa.len)) {
+                .SUCCESS => {},
+                .INPROGRESS => in_progress = true,
+                .CONNREFUSED => return error.ConnectionRefused,
+                .NETUNREACH, .HOSTUNREACH => return error.NetworkUnreachable,
+                .ADDRNOTAVAIL => return error.AddressUnavailable,
+                .ACCES, .PERM => return error.AccessDenied,
+                else => return error.SystemResources,
+            }
+            break :blk f;
+        },
+        .inherit => return error.InvalidOptions,
+    };
+
+    var cred: sys.ucred = undefined;
+    if (transport == .unix) {
+        cred = switch (sys.peerCred(fd_)) {
+            .ok => |v| v,
+            .err => {
+                sys.close(fd_);
+                return error.SystemResources;
+            },
+        };
+        if (!options.security.unix.allows(cred)) {
+            sys.close(fd_);
+            loop.stats.auth_failures += 1;
+            return error.Unauthorized;
+        }
+    }
+
+    // From here the connection owns the descriptor.
+    const c = loop.create(fd_, transport, options.conn, null, options.user) catch {
+        sys.close(fd_);
+        return error.OutOfMemory;
+    };
+    c.cred = cred;
+    c.address = address;
+    if (in_progress) {
+        c.state = .connecting;
+        if (options.security == .tls) c.session = loop.newSession(c, options.security.tls) catch {
+            loop.destroy(c);
+            return error.OutOfMemory;
+        };
+        if (!loop.register(c)) {
+            loop.destroy(c);
+            return error.SystemResources;
+        }
+    } else {
+        loop.startSession(c, options.security) catch {
+            loop.destroy(c);
+            return error.OutOfMemory;
+        };
+    }
+    c.announced = true;
+    return @enumFromInt(c.handle);
+}
+
+fn applyTcpOptions(fd_: sys.fd_t, o: ConnOptions) void {
+    if (o.tcp_nodelay) _ = sys.setsockoptInt(fd_, linux.IPPROTO.TCP, linux.TCP.NODELAY, 1);
+    if (o.tcp_keepalive_idle_s != 0) {
+        _ = sys.setsockoptInt(fd_, linux.SOL.SOCKET, linux.SO.KEEPALIVE, 1);
+        _ = sys.setsockoptInt(fd_, linux.IPPROTO.TCP, linux.TCP.KEEPIDLE, @intCast(o.tcp_keepalive_idle_s));
+        _ = sys.setsockoptInt(fd_, linux.IPPROTO.TCP, linux.TCP.KEEPINTVL, @intCast(@max(1, o.tcp_keepalive_interval_s)));
+        _ = sys.setsockoptInt(fd_, linux.IPPROTO.TCP, linux.TCP.KEEPCNT, @intCast(@max(1, o.tcp_keepalive_count)));
+    }
+    if (o.send_buffer_bytes != 0) _ = sys.setsockoptInt(fd_, linux.SOL.SOCKET, linux.SO.SNDBUF, @intCast(o.send_buffer_bytes));
+    if (o.receive_buffer_bytes != 0) _ = sys.setsockoptInt(fd_, linux.SOL.SOCKET, linux.SO.RCVBUF, @intCast(o.receive_buffer_bytes));
+}
+
+fn create(loop: *Loop, fd_: sys.fd_t, transport: Transport, opts: ConnOptions, listener: ?Listener, user: u64) Allocator.Error!*Connection {
+    const c = try loop.gpa.create(Connection);
+    errdefer loop.gpa.destroy(c);
+    c.* = .{
+        .handle = 0,
+        .fd = fd_,
+        .state = .preface,
+        .transport = transport,
+        .listener = listener,
+        .user = user,
+        .opts = opts,
+        .created = loop.now,
+        .last_rx = loop.now,
+        .last_tx = loop.now,
+    };
+    // Room for this connection's opened and closed events, so queueing
+    // them never fails.
+    loop.compactEvents();
+    try loop.events.ensureTotalCapacity(loop.gpa, 2 * (@as(usize, loop.connections) + 1) + 64);
+    c.handle = try loop.insert(.{ .conn = c });
+    loop.connections += 1;
+    loop.scheduleSweep(loop.now + @as(i64, loop.options.sweep_interval_ms) * std.time.ns_per_ms);
+    return c;
+}
+
+fn newSession(loop: *Loop, c: *Connection, ctx: *tls.Context) Allocator.Error!*tls.Session {
+    const s = try loop.gpa.create(tls.Session);
+    s.init(ctx, c.fd) catch {
+        loop.gpa.destroy(s);
+        return error.OutOfMemory;
+    };
+    return s;
+}
+
+/// Registers the socket and starts TLS or the preface exchange.
+fn startSession(loop: *Loop, c: *Connection, security: Security) Allocator.Error!void {
+    if (c.transport == .tcp and c.listener != null) applyTcpOptions(c.fd, c.opts);
+    if (security == .tls) {
+        c.session = try loop.newSession(c, security.tls);
+        c.state = .handshake;
+    } else {
+        try loop.queuePreface(c);
+    }
+    if (!loop.register(c)) return error.OutOfMemory;
+    // Data may have arrived before registration; edge-triggered epoll would
+    // not report it, so look now.
+    c.readable = true;
+    c.writable = true;
+    loop.ready.push(c);
+    loop.dirty.push(c);
+}
+
+fn register(loop: *Loop, c: *Connection) bool {
+    const events = linux.EPOLL.IN | linux.EPOLL.OUT | linux.EPOLL.RDHUP | linux.EPOLL.ET;
+    return sys.epollCtl(loop.epfd, linux.EPOLL.CTL_ADD, c.fd, events, c.handle) == .SUCCESS;
+}
+
+fn queuePreface(loop: *Loop, c: *Connection) Allocator.Error!void {
+    c.state = .preface;
+    const bytes = (frame.Preface{ .max_message = c.opts.max_message }).encode();
+    try c.tx.append(&loop.pool, &bytes);
+    c.tx_prefix = frame.preface_len;
+    loop.stats.send_queue_bytes += frame.preface_len;
+}
+
+fn destroy(loop: *Loop, c: *Connection) void {
+    if (c.state != .closed) {
+        sys.close(c.fd);
+        if (c.state != .open and c.state != .closing and c.listener != null) loop.handshaking -= 1;
+    }
+    if (c.session) |s| {
+        s.deinit();
+        loop.gpa.destroy(s);
+    }
+    loop.stats.send_queue_bytes -= c.tx.len();
+    c.tx.free(&loop.pool);
+    loop.rx_bytes -= c.rx.mem.len;
+    c.rx.free(&loop.pool);
+    loop.ready.remove(c);
+    loop.dirty.remove(c);
+    loop.blocked.remove(c);
+    loop.starved.remove(c);
+    loop.reap.remove(c);
+    if (loop.active == c) loop.active = null;
+    if (loop.current) |cur| if (cur.conn == c) {
+        loop.current = null;
+    };
+    if (loop.retiring == c) loop.retiring = null;
+    loop.release(c.handle);
+    loop.connections -= 1;
+    loop.gpa.destroy(c);
+    if (loop.listeners_paused) loop.resumeListeners();
+}
+
+/// Re-arms listeners paused at the connection limit or after accept
+/// failures, once there is room and their backoff has passed.
+fn resumeListeners(loop: *Loop) void {
+    if (loop.atCapacity()) return;
+    var still_paused = false;
+    for (loop.slots.items) |slot| switch (slot.ptr) {
+        .listener => |l| if (!l.registered) {
+            if (l.retry_at > loop.now) {
+                still_paused = true;
+                continue;
+            }
+            l.retry_at = 0;
+            if (!loop.registerListener(l)) still_paused = true;
+        },
+        else => {},
+    };
+    loop.listeners_paused = still_paused;
+}
+
+/// Ends a connection at once. Queued data is dropped; announced
+/// connections get a `closed` event.
+fn fail(loop: *Loop, c: *Connection, reason: CloseReason) void {
+    if (c.state == .closed) return;
+    switch (reason) {
+        .handshake_failed => loop.stats.handshake_failures += 1,
+        .unauthorized => loop.stats.auth_failures += 1,
+        .protocol_error, .message_too_large, .version_mismatch => loop.stats.protocol_errors += 1,
+        .handshake_timeout, .idle_timeout, .frame_timeout, .write_timeout, .drain_timeout => loop.stats.timeouts += 1,
+        else => {},
+    }
+    if (c.state != .open and c.state != .closing and c.listener != null) loop.handshaking -= 1;
+    const was_opened = c.state == .open or c.state == .closing;
+    sys.close(c.fd);
+    c.state = .closed;
+    loop.ready.remove(c);
+    loop.dirty.remove(c);
+    loop.blocked.remove(c);
+    loop.starved.remove(c);
+    if (c.announced) {
+        if (was_opened) loop.stats.closed += 1;
+        loop.pushEvent(.{ .closed = .{
+            .conn = @enumFromInt(c.handle),
+            .user = c.user,
+            .reason = reason,
+            .code = c.close_code,
+            .delivery = c.delivery,
+        } });
+    } else {
+        loop.reap.push(c);
+    }
+}
+
+/// Queues an opened or closed event in the capacity `create` reserved, or
+/// a writable event after `notifyWritable` checked for room.
+fn pushEvent(loop: *Loop, ev: Event) void {
+    if (loop.events.items.len == loop.events.capacity) loop.compactEvents();
+    loop.events.appendAssumeCapacity(ev);
+}
+
+fn compactEvents(loop: *Loop) void {
+    if (loop.event_head == 0) return;
+    const rest = loop.events.items[loop.event_head..];
+    std.mem.copyForwards(Event, loop.events.items[0..rest.len], rest);
+    loop.events.shrinkRetainingCapacity(rest.len);
+    loop.event_head = 0;
+}
+
+/// Closes a connection. `graceful` sends what is queued, tells the peer,
+/// and waits (up to the drain timeout) for the peer to finish; `abort`
+/// drops everything now. Either way a `closed` event follows.
+pub fn close(loop: *Loop, handle: Conn, mode: enum { graceful, abort }) void {
+    const c = loop.conn(handle) orelse return;
+    switch (mode) {
+        .abort => loop.fail(c, .aborted),
+        .graceful => if (c.state == .open) loop.startClose(c, .normal) else if (c.state != .closing) loop.fail(c, .aborted),
+    }
+}
+
+fn startClose(loop: *Loop, c: *Connection, code: frame.CloseCode) void {
+    std.debug.assert(c.state == .open);
+    c.state = .closing;
+    c.close_code = @intFromEnum(code);
+    c.drain_deadline = loop.now + @as(i64, c.opts.drain_timeout_ms) * std.time.ns_per_ms;
+    loop.scheduleSweep(c.drain_deadline);
+    loop.dirty.push(c);
+}
+
+pub const SendError = error{
+    /// Not a live connection.
+    InvalidHandle,
+    /// Not yet opened.
+    NotOpen,
+    /// Closing or closed; nothing more can be sent.
+    Closed,
+    /// Over the peer's limit; never accepted.
+    MessageTooLarge,
+    /// The send queue is full. Retry after a `writable` event.
+    WouldBlock,
+    OutOfMemory,
+};
+
+/// Queues one message. On success it will be transmitted unless the
+/// connection fails, and the returned sequence number identifies it in
+/// `Delivery`. On error nothing was queued.
+pub fn send(loop: *Loop, handle: Conn, data: []const u8) SendError!u64 {
+    const c = loop.conn(handle) orelse return error.InvalidHandle;
+    switch (c.state) {
+        .open => {},
+        .connecting, .handshake, .preface => return error.NotOpen,
+        .closing, .closed => return error.Closed,
+    }
+    if (data.len > c.peer_max) return error.MessageTooLarge;
+    // A queue under the watermark always takes the next message whole, so
+    // messages larger than the watermark still make progress.
+    if (c.tx.len() >= c.opts.send_high_watermark or loop.stats.send_queue_bytes >= loop.options.max_send_queue_bytes) {
+        loop.stats.send_would_block += 1;
+        c.send_blocked = true;
+        loop.blocked.push(c);
+        return error.WouldBlock;
+    }
+    const total: u32 = frame.header_len + @as(u32, @intCast(data.len));
+    try c.tx.reserve(&loop.pool, total);
+    frame.writeHeader(c.tx.spare()[0..frame.header_len], .data, @intCast(data.len));
+    @memcpy(c.tx.spare()[frame.header_len..][0..data.len], data);
+    c.tx.tail += total;
+    loop.stats.send_queue_bytes += total;
+    loop.stats.messages_sent += 1;
+    c.delivery.accepted += 1;
+    loop.dirty.push(c);
+    return c.delivery.accepted;
+}
+
+/// Writes queued data now instead of at the next `poll`.
+pub fn flush(loop: *Loop) void {
+    loop.flushDirty();
+}
+
+/// Stops (or resumes) reading from a connection. The peer is slowed by
+/// transport flow control once buffers fill.
+pub fn setPaused(loop: *Loop, handle: Conn, paused: bool) void {
+    const c = loop.conn(handle) orelse return;
+    c.paused = paused;
+    if (paused) {
+        loop.ready.remove(c);
+    } else if (c.state != .closed) {
+        loop.ready.push(c);
+    }
+}
+
+pub fn setUser(loop: *Loop, handle: Conn, user: u64) void {
+    if (loop.conn(handle)) |c| c.user = user;
+}
+
+pub fn delivery(loop: *Loop, handle: Conn) ?Delivery {
+    const c = loop.conn(handle) orelse return null;
+    return c.delivery;
+}
+
+/// Bytes queued for sending on the connection.
+pub fn queued(loop: *Loop, handle: Conn) ?u32 {
+    const c = loop.conn(handle) orelse return null;
+    return c.tx.len();
+}
+
+/// The authenticated peer, once the connection is open.
+pub fn peer(loop: *Loop, handle: Conn) ?Peer {
+    const c = loop.conn(handle) orelse return null;
+    if (c.state != .open and c.state != .closing) return null;
+    if (c.transport == .unix) return .{ .unix = c.cred };
+    if (c.session) |s| return .{ .tls = .{ .identity = s.peer, .address = c.address.? } };
+    return .{ .plaintext = c.address.? };
+}
+
+/// Starts a graceful close of every connection and stops all listeners.
+/// Keep polling until `connectionCount` is 0 (or give up and `deinit`).
+pub fn shutdown(loop: *Loop) void {
+    for (loop.slots.items) |slot| switch (slot.ptr) {
+        .free => {},
+        .listener => |l| loop.destroyListener(l),
+        .conn => |c| switch (c.state) {
+            .open => loop.startClose(c, .going_away),
+            .closing, .closed => {},
+            else => loop.fail(c, .aborted),
+        },
+    };
+}
+
+pub fn connectionCount(loop: *const Loop) u32 {
+    return loop.connections;
+}
+
+// ---------------------------------------------------------------------------
+// Polling
+
+/// Waits up to `timeout_ms` (-1: no limit, 0: do not block) for I/O,
+/// deadlines or `wake`, after writing queued sends. Then call `next` until
+/// it returns null.
+pub fn poll(loop: *Loop, timeout_ms: i32) void {
+    loop.retire();
+    loop.now = sys.now();
+    loop.stats.polls += 1;
+    loop.flushDirty();
+    loop.budget = loop.options.max_events_per_poll;
+
+    var timeout = timeout_ms;
+    if (loop.ready.head != null or loop.event_head < loop.events.items.len) {
+        timeout = 0;
+    } else if (loop.next_sweep != std.math.maxInt(i64)) {
+        const until: i64 = @divFloor(@max(0, loop.next_sweep - loop.now) + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+        if (timeout < 0 or until < timeout) timeout = @intCast(@min(until, std.math.maxInt(i32)));
+    }
+
+    var events: [max_wait_events]linux.epoll_event = undefined;
+    const n = sys.epollWait(loop.epfd, &events, timeout);
+    loop.now = sys.now();
+    for (events[0..n]) |ev| loop.dispatch(ev);
+
+    if (loop.now >= loop.next_sweep) loop.sweep();
+    loop.flushDirty();
+}
+
+fn dispatch(loop: *Loop, ev: linux.epoll_event) void {
+    const data = ev.data.u64;
+    if (data == 0) {
+        var value: u64 = undefined;
+        _ = linux.read(loop.wakefd, std.mem.asBytes(&value), 8);
+        loop.woken.store(false, .release);
+        loop.stats.wakeups += 1;
+        return;
+    }
+    const slot = loop.slotFor(data) orelse return;
+    switch (slot.ptr) {
+        .free => {},
+        .listener => |l| loop.acceptFrom(l),
+        .conn => |c| {
+            const in_mask = linux.EPOLL.IN | linux.EPOLL.RDHUP | linux.EPOLL.HUP | linux.EPOLL.ERR;
+            const readable = ev.events & in_mask != 0;
+            const writable = ev.events & (linux.EPOLL.OUT | linux.EPOLL.HUP | linux.EPOLL.ERR) != 0;
+            if (readable) c.readable = true;
+            if (writable) c.writable = true;
+            switch (c.state) {
+                .connecting, .handshake => loop.ready.push(c),
+                .preface, .open, .closing => {
+                    if (readable and !c.paused) loop.ready.push(c);
+                    if (writable and (c.tx.len() > 0 or c.state == .closing)) loop.dirty.push(c);
+                },
+                .closed => {},
+            }
+        },
+    }
+}
+
+/// Consumes what the last `next` returned.
+fn retire(loop: *Loop) void {
+    if (loop.current) |cur| {
+        loop.current = null;
+        const c = cur.conn;
+        c.rx.consume(cur.len);
+        loop.releaseRx(c);
+        if (c.delivery.received - c.ack_sent >= ack_batch and c.state == .open) loop.dirty.push(c);
+    }
+    if (loop.retiring) |c| {
+        loop.retiring = null;
+        loop.destroy(c);
+    }
+    while (loop.reap.pop()) |c| loop.destroy(c);
+}
+
+fn releaseRx(loop: *Loop, c: *Connection) void {
+    if (c.rx.len() != 0) return;
+    const size = c.rx.mem.len;
+    if (size == 0) return;
+    loop.rx_bytes -= size;
+    c.rx.release(&loop.pool);
+    if (size > loop.pool.chunk) {
+        while (loop.starved.pop()) |s| loop.ready.push(s);
+    }
+}
+
+/// Returns the next event, or null when there is nothing more until the
+/// next `poll`.
+pub fn next(loop: *Loop) ?Event {
+    loop.retire();
+    while (true) {
+        if (loop.event_head < loop.events.items.len) {
+            const ev = loop.events.items[loop.event_head];
+            loop.event_head += 1;
+            if (loop.event_head == loop.events.items.len) {
+                loop.events.clearRetainingCapacity();
+                loop.event_head = 0;
+            }
+            if (ev == .closed) loop.retiring = loop.conn(ev.closed.conn);
+            return ev;
+        }
+        if (loop.budget == 0) {
+            if (loop.active) |c| {
+                loop.active = null;
+                c.turn = 0;
+                loop.ready.push(c);
+            }
+            // Leftover work: make the epoll descriptor readable so loops
+            // embedded elsewhere come back promptly.
+            if (loop.ready.head != null) loop.wake();
+            return null;
+        }
+        const c = loop.active orelse loop.ready.pop() orelse return null;
+        loop.active = c;
+        if (loop.pump(c)) |ev| {
+            loop.budget -= 1;
+            c.turn += 1;
+            if (c.turn >= messages_per_turn) {
+                c.turn = 0;
+                loop.active = null;
+                loop.ready.push(c);
+            }
+            return ev;
+        }
+        c.turn = 0;
+        if (loop.active == c) loop.active = null;
+    }
+}
+
+const Fill = enum { progress, wait, starved, eof, failed };
+
+/// Advances a connection: connection setup, handshake, preface, then
+/// frames. Returns a message, or null when it cannot progress (having
+/// queued any other event). Called only from `next`.
+fn pump(loop: *Loop, c: *Connection) ?Event {
+    while (true) switch (c.state) {
+        .closed => return null,
+        .connecting => {
+            if (!c.writable) return null;
+            const e = sys.socketError(c.fd);
+            if (e != .SUCCESS) {
+                loop.fail(c, .connect_failed);
+                return null;
+            }
+            if (c.session != null) {
+                c.state = .handshake;
+            } else {
+                loop.queuePreface(c) catch {
+                    loop.fail(c, .out_of_memory);
+                    return null;
+                };
+                loop.dirty.push(c);
+            }
+        },
+        .handshake => {
+            const s = c.session.?;
+            const status = s.handshake() catch |err| {
+                loop.fail(c, switch (err) {
+                    error.Unauthorized => .unauthorized,
+                    error.Transport => .peer_eof,
+                    else => .handshake_failed,
+                });
+                return null;
+            };
+            switch (status) {
+                .want_read, .want_write => return null,
+                .done => {
+                    loop.queuePreface(c) catch {
+                        loop.fail(c, .out_of_memory);
+                        return null;
+                    };
+                    loop.dirty.push(c);
+                },
+            }
+        },
+        .preface => {
+            if (c.rx.len() < frame.preface_len) {
+                switch (loop.fill(c, frame.preface_len)) {
+                    .progress => continue,
+                    .starved, .wait => return null,
+                    .eof => {
+                        loop.fail(c, .peer_eof);
+                        return null;
+                    },
+                    .failed => return null,
+                }
+            }
+            const remote = frame.Preface.decode(c.rx.data()[0..frame.preface_len]) catch {
+                loop.fail(c, .protocol_error);
+                return null;
+            };
+            const local: frame.Preface = .{ .max_message = c.opts.max_message };
+            if (local.negotiate(remote) == null) {
+                loop.fail(c, .version_mismatch);
+                return null;
+            }
+            c.rx.consume(frame.preface_len);
+            c.peer_max = @min(remote.max_message, frame.max_payload);
+            c.state = .open;
+            if (c.listener != null) {
+                loop.handshaking -= 1;
+                if (loop.listeners_paused) loop.resumeListeners();
+            }
+            c.announced = true;
+            loop.stats.opened += 1;
+            loop.pushEvent(.{ .opened = .{ .conn = @enumFromInt(c.handle), .listener = c.listener, .user = c.user } });
+            // Frames may already be buffered; they follow the opened event.
+            if (!c.paused) loop.ready.push(c);
+            return null;
+        },
+        .open, .closing => return if (c.paused) null else loop.frames(c),
+    };
+}
+
+/// Parses buffered frames, reading more as needed.
+fn frames(loop: *Loop, c: *Connection) ?Event {
+    while (true) {
+        if (c.rx_skip > 0) {
+            const drop = @min(c.rx_skip, c.rx.len());
+            c.rx.consume(drop);
+            c.rx_skip -= drop;
+        }
+        if (c.rx_skip == 0) {
+            const parsed = frame.parseHeader(c.rx.data(), c.opts.max_message) catch |err| {
+                loop.fail(c, if (err == error.FrameTooLarge) .message_too_large else .protocol_error);
+                return null;
+            };
+            if (parsed) |h| {
+                const total = frame.header_len + h.len;
+                if (h.type.isExtension()) {
+                    c.rx.consume(frame.header_len);
+                    c.rx_skip = h.len;
+                    continue;
+                }
+                if (c.rx.len() >= total) {
+                    c.partial_since = 0;
+                    const payload = c.rx.data()[frame.header_len..total];
+                    switch (h.type) {
+                        .data => {
+                            c.delivery.received += 1;
+                            loop.stats.messages_received += 1;
+                            loop.current = .{ .conn = c, .len = total };
+                            return .{ .message = .{ .conn = @enumFromInt(c.handle), .user = c.user, .seq = c.delivery.received, .data = payload } };
+                        },
+                        .ping => {
+                            c.pong = payload[0..frame.ping_len].*;
+                            loop.dirty.push(c);
+                        },
+                        .pong => c.ping_out = false,
+                        .ack => {
+                            const n = std.mem.readInt(u64, payload[0..8], .big);
+                            if (n < c.delivery.acknowledged or n > c.delivery.transmitted) {
+                                loop.fail(c, .protocol_error);
+                                return null;
+                            }
+                            c.delivery.acknowledged = n;
+                        },
+                        .close => {
+                            if (c.peer_closed) {
+                                loop.fail(c, .protocol_error);
+                                return null;
+                            }
+                            c.peer_closed = true;
+                            const code = std.mem.readInt(u16, payload[0..2], .big);
+                            if (c.state == .open) {
+                                c.peer_initiated = true;
+                                loop.startClose(c, .normal);
+                                c.close_code = code;
+                            }
+                        },
+                        _ => unreachable,
+                    }
+                    c.rx.consume(total);
+                    continue;
+                }
+            }
+        }
+        if (c.paused) return null;
+        const want: u32 = if (c.rx_skip > 0)
+            0
+        else if (frame.parseHeader(c.rx.data(), c.opts.max_message) catch null) |h|
+            frame.header_len + h.len
+        else
+            frame.header_len;
+        switch (loop.fill(c, want)) {
+            .progress => {},
+            .starved, .failed => return null,
+            .wait => {
+                if ((c.rx.len() > 0 or c.rx_skip > 0) and c.partial_since == 0) {
+                    c.partial_since = loop.now;
+                    loop.scheduleSweep(loop.now + @as(i64, c.opts.frame_timeout_ms) * std.time.ns_per_ms);
+                }
+                loop.releaseRx(c);
+                return null;
+            },
+            .eof => {
+                loop.onEof(c);
+                return null;
+            },
+        }
+    }
+}
+
+/// Reads into `c.rx`, making room for a frame of `want` total bytes.
+fn fill(loop: *Loop, c: *Connection, want: u32) Fill {
+    if (!c.readable and !(c.session != null and c.session.?.pending())) return .wait;
+    const target = @max(want, @min(loop.pool.chunk, frame.header_len + c.opts.max_message));
+    if (c.rx.mem.len - c.rx.head < target or c.rx.spare().len == 0) {
+        const old = c.rx.mem.len;
+        const new_size = loop.pool.sizeFor(@max(target, c.rx.len() + 1));
+        const grows = new_size > old;
+        if (grows and loop.rx_bytes - old + new_size > loop.options.max_receive_buffer_bytes) {
+            loop.starved.push(c);
+            return .starved;
+        }
+        c.rx.reserve(&loop.pool, target -| c.rx.len()) catch {
+            loop.fail(c, .out_of_memory);
+            return .failed;
+        };
+        loop.rx_bytes = loop.rx_bytes - old + c.rx.mem.len;
+    }
+    const spare = c.rx.spare();
+    if (c.session) |s| {
+        const r = s.read(spare) catch |err| {
+            if (err == error.Closed) return .eof;
+            if (err == error.Transport and s.eof) return .eof;
+            loop.fail(c, if (err == error.Transport) transportReason(s.transport_errno) else .protocol_error);
+            return .failed;
+        };
+        switch (r) {
+            .n => |n| return loop.received(c, n),
+            .wait => |w| {
+                if (w == .want_read) c.readable = false;
+                return .wait;
+            },
+        }
+    }
+    switch (sys.read(c.fd, spare)) {
+        .ok => |n| return if (n == 0) .eof else loop.received(c, n),
+        .err => |e| {
+            if (e == .AGAIN) {
+                c.readable = false;
+                return .wait;
+            }
+            loop.fail(c, transportReason(e));
+            return .failed;
+        },
+    }
+}
+
+fn received(loop: *Loop, c: *Connection, n: usize) Fill {
+    c.rx.tail += @intCast(n);
+    c.last_rx = loop.now;
+    loop.stats.bytes_received += n;
+    if (c.session) |s| if (s.needsRekey() and c.state == .open) loop.startClose(c, .rekey);
+    return .progress;
+}
+
+fn transportReason(e: linux.E) CloseReason {
+    return switch (e) {
+        .CONNRESET, .PIPE => .reset,
+        else => .io_error,
+    };
+}
+
+fn onEof(loop: *Loop, c: *Connection) void {
+    if (c.rx.len() > 0 or c.rx_skip > 0) return loop.fail(c, .protocol_error);
+    c.eof = true;
+    if (!c.peer_closed) {
+        // The stream ended without a close frame. That only completes a
+        // close we started and already finished sending.
+        return loop.fail(c, if (c.state == .closing and c.shut_wr) .local else .peer_eof);
+    }
+    if (c.shut_wr) loop.finishClose(c);
+}
+
+fn finishClose(loop: *Loop, c: *Connection) void {
+    loop.fail(c, if (c.peer_initiated) .peer else .local);
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+
+fn flushDirty(loop: *Loop) void {
+    while (loop.dirty.pop()) |c| loop.flushConn(c);
+    loop.notifyWritable();
+}
+
+fn appendControl(loop: *Loop, c: *Connection, t: frame.Type, payload: []const u8) bool {
+    var bytes: [frame.header_len + 8]u8 = undefined;
+    frame.writeHeader(bytes[0..frame.header_len], t, @intCast(payload.len));
+    @memcpy(bytes[frame.header_len..][0..payload.len], payload);
+    const n = frame.header_len + payload.len;
+    c.tx.append(&loop.pool, bytes[0..n]) catch {
+        loop.fail(c, .out_of_memory);
+        return false;
+    };
+    loop.stats.send_queue_bytes += n;
+    return true;
+}
+
+fn flushConn(loop: *Loop, c: *Connection) void {
+    switch (c.state) {
+        .connecting, .handshake, .closed => return,
+        .preface, .open, .closing => {},
+    }
+    if (c.state == .open or c.state == .closing) {
+        if (c.pong) |p| {
+            c.pong = null;
+            if (!c.close_queued and !loop.appendControl(c, .pong, &p)) return;
+        }
+        const ack_due = c.delivery.received != c.ack_sent and
+            (c.delivery.received - c.ack_sent >= ack_batch or c.state == .closing or c.tx.len() > 0);
+        if (ack_due and !c.close_queued) {
+            var v: [8]u8 = undefined;
+            std.mem.writeInt(u64, &v, c.delivery.received, .big);
+            if (!loop.appendControl(c, .ack, &v)) return;
+            c.ack_sent = c.delivery.received;
+            c.ack_at = loop.now;
+        }
+        if (c.state == .closing and !c.close_queued) {
+            var v: [2]u8 = undefined;
+            std.mem.writeInt(u16, &v, if (c.peer_initiated) @intFromEnum(frame.CloseCode.normal) else c.close_code, .big);
+            if (!loop.appendControl(c, .close, &v)) return;
+            c.close_queued = true;
+        }
+    }
+
+    while (c.tx.len() > 0 and c.writable) {
+        const n = loop.write(c) orelse return;
+        if (n == 0) break;
+        loop.consumeTx(c, n);
+    }
+    if (c.tx.len() == 0) c.tx.release(&loop.pool);
+
+    if (c.state == .closing and c.close_queued and c.tx.len() == 0 and !c.shut_wr) {
+        if (c.session) |s| {
+            const status = s.closeNotify() catch .done;
+            if (status == .want_write) {
+                c.writable = false;
+                return;
+            }
+        }
+        sys.shutdown(c.fd, linux.SHUT.WR);
+        c.shut_wr = true;
+        if (c.eof) loop.finishClose(c);
+    }
+}
+
+/// Writes from the front of `tx`. Returns bytes consumed, 0 when the
+/// socket is full, or null after failing the connection.
+fn write(loop: *Loop, c: *Connection) ?u32 {
+    const pending = c.tx.data();
+    if (c.session) |s| {
+        const len: u32 = if (c.tls_inflight != 0) c.tls_inflight else @min(pending.len, 16384);
+        const r = s.write(pending[0..len]) catch |err| {
+            loop.fail(c, if (err == error.Transport) transportReason(s.transport_errno) else .protocol_error);
+            return null;
+        };
+        switch (r) {
+            .n => |n| {
+                c.tls_inflight = 0;
+                if (s.needsRekey() and c.state == .open) loop.startClose(c, .rekey);
+                return @intCast(n);
+            },
+            .wait => {
+                c.tls_inflight = len;
+                c.writable = false;
+                return 0;
+            },
+        }
+    }
+    switch (sys.send(c.fd, pending)) {
+        .ok => |n| return @intCast(n),
+        .err => |e| {
+            if (e == .AGAIN) {
+                c.writable = false;
+                return 0;
+            }
+            loop.fail(c, transportReason(e));
+            return null;
+        },
+    }
+}
+
+/// Drops `n` written bytes from `tx`, counting completed DATA frames.
+fn consumeTx(loop: *Loop, c: *Connection, n: u32) void {
+    var left = n;
+    var pos: u32 = 0;
+    const bytes = c.tx.data();
+    while (left > 0) {
+        if (c.tx_prefix > 0) {
+            const take = @min(left, c.tx_prefix);
+            c.tx_prefix -= take;
+            left -= take;
+            pos += take;
+            continue;
+        }
+        if (c.tx_frame_left == 0) {
+            const h = bytes[pos..][0..frame.header_len];
+            c.tx_frame_left = frame.header_len + std.mem.readInt(u24, h[1..4], .big);
+            c.tx_frame_data = h[0] == @intFromEnum(frame.Type.data);
+        }
+        const take = @min(left, c.tx_frame_left);
+        c.tx_frame_left -= take;
+        left -= take;
+        pos += take;
+        if (c.tx_frame_left == 0 and c.tx_frame_data) c.delivery.transmitted += 1;
+    }
+    c.tx.consume(n);
+    c.last_tx = loop.now;
+    loop.stats.bytes_sent += n;
+    loop.stats.send_queue_bytes -= n;
+}
+
+fn notifyWritable(loop: *Loop) void {
+    if (loop.blocked.head == null) return;
+    if (loop.stats.send_queue_bytes > loop.options.max_send_queue_bytes / 2) return;
+    var it = loop.blocked.head;
+    while (it) |c| {
+        it = c.blocked.next;
+        if (c.state != .open) {
+            loop.blocked.remove(c);
+            continue;
+        }
+        if (c.tx.len() > c.opts.send_low_watermark) continue;
+        if (loop.events.items.len == loop.events.capacity) {
+            loop.compactEvents();
+            // Full of unconsumed events; try again after the next poll.
+            if (loop.events.items.len == loop.events.capacity) return;
+        }
+        loop.blocked.remove(c);
+        c.send_blocked = false;
+        loop.pushEvent(.{ .writable = .{ .conn = @enumFromInt(c.handle), .user = c.user } });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deadlines
+
+fn scheduleSweep(loop: *Loop, at: i64) void {
+    const interval = @as(i64, loop.options.sweep_interval_ms) * std.time.ns_per_ms;
+    // Round to the sweep cadence so many deadlines share one wakeup.
+    const rounded = @max(at, loop.now + interval);
+    if (rounded < loop.next_sweep) loop.next_sweep = rounded;
+}
+
+/// Checks every connection's deadlines. Runs at most once per sweep
+/// interval, and only while connections exist.
+fn sweep(loop: *Loop) void {
+    const now = loop.now;
+    const interval = @as(i64, loop.options.sweep_interval_ms) * std.time.ns_per_ms;
+    loop.next_sweep = std.math.maxInt(i64);
+    if (loop.listeners_paused) loop.resumeListeners();
+    for (loop.slots.items) |slot| {
+        const c = switch (slot.ptr) {
+            .conn => |c| c,
+            .listener => |l| {
+                if (!l.registered and l.retry_at != 0) loop.scheduleSweep(l.retry_at);
+                continue;
+            },
+            .free => continue,
+        };
+        const ms = std.time.ns_per_ms;
+        switch (c.state) {
+            .closed => continue,
+            .connecting, .handshake, .preface => {
+                if (now - c.created >= @as(i64, c.opts.handshake_timeout_ms) * ms) {
+                    loop.fail(c, .handshake_timeout);
+                    continue;
+                }
+            },
+            .open, .closing => {
+                if (c.state == .closing and now >= c.drain_deadline) {
+                    loop.fail(c, .drain_timeout);
+                    continue;
+                }
+                if (c.partial_since != 0 and now - c.partial_since >= @as(i64, c.opts.frame_timeout_ms) * ms) {
+                    loop.fail(c, .frame_timeout);
+                    continue;
+                }
+                if (c.tx.len() > 0 and now - c.last_tx >= @as(i64, c.opts.write_timeout_ms) * ms) {
+                    loop.fail(c, .write_timeout);
+                    continue;
+                }
+                if (c.state == .open) {
+                    const quiet = now - c.last_rx;
+                    if (c.opts.idle_timeout_ms != 0 and quiet >= c.idleTimeoutNs()) {
+                        loop.fail(c, .idle_timeout);
+                        continue;
+                    }
+                    if (c.opts.heartbeat_ms != 0 and quiet >= @as(i64, c.opts.heartbeat_ms) * ms and !c.ping_out) {
+                        var payload: [8]u8 = undefined;
+                        std.mem.writeInt(i64, &payload, now, .big);
+                        if (!loop.appendControl(c, .ping, &payload)) continue;
+                        c.ping_out = true;
+                        loop.dirty.push(c);
+                    }
+                    if (c.delivery.received != c.ack_sent and now - c.ack_at >= ack_interval_ns) {
+                        var v: [8]u8 = undefined;
+                        std.mem.writeInt(u64, &v, c.delivery.received, .big);
+                        if (!loop.appendControl(c, .ack, &v)) continue;
+                        c.ack_sent = c.delivery.received;
+                        c.ack_at = now;
+                        loop.dirty.push(c);
+                    }
+                }
+            },
+        }
+        loop.scheduleSweep(now + interval);
+    }
+}
