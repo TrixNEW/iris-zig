@@ -76,6 +76,21 @@ pub fn build(b: *std.Build) void {
     c_run.expectStdOutEqual("c abi ok\n");
     test_step.dependOn(&c_run.step);
 
+    const bench_module = b.createModule(.{
+        .root_source_file = b.path("bench/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "iris", .module = iris }},
+    });
+    const bench = b.addExecutable(.{ .name = "iris-bench", .root_module = bench_module });
+    const bench_run = b.addRunArtifact(bench);
+    bench_run.addPassthruArgs();
+    const bench_step = b.step("bench", "Run benchmarks (use -Doptimize=ReleaseFast; args after --)");
+    bench_step.dependOn(&b.addInstallArtifact(bench, .{}).step);
+    bench_step.dependOn(&bench_run.step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = bench_module })).step);
+
     // Needs python3 and the openssl CLI.
     const interop_step = b.step("interop", "Run interop tests against Python ssl (OpenSSL)");
     const interop_peer = cProgram(b, "interop-peer", "tests/interop/peer.c", static_lib, target, optimize, sanitize_thread);
