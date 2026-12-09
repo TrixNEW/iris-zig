@@ -159,7 +159,7 @@ def refused(d, port, ctx, what):
             data = s.recv(64)
             if data == b"":
                 return
-    except (ssl.SSLError, ConnectionError, EOFError, socket.timeout):
+    except (ssl.SSLError, ConnectionError, EOFError):
         return
     raise AssertionError(f"{what} was not refused")
 
