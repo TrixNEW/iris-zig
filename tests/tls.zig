@@ -259,3 +259,42 @@ test "TLS listener rejects a client-role context and plaintext peers" {
     try std.testing.expect(!s.client_open);
     try std.testing.expect(s.server == null);
 }
+
+test "handshake bursts are spread over polls and all complete" {
+    var pki = try Pki.init();
+    defer pki.deinit();
+    const server_ctx = try pki.serverCtx(.{ .any_verified = true });
+    defer server_ctx.release();
+    const client_ctx = try pki.clientCtx(pki.client, "server.iris.test", .{ .any_verified = true });
+    defer client_ctx.release();
+
+    const server = try iris.Loop.init(gpa, .{ .handshakes_per_poll = 2 });
+    defer server.deinit();
+    const client = try iris.Loop.init(gpa, .{});
+    defer client.deinit();
+    const address = try listenTls(server, server_ctx);
+
+    const n = 40;
+    for (0..n) |_| _ = try client.connect(.{ .endpoint = .{ .tcp = address }, .security = .{ .tls = client_ctx } });
+    var server_open: usize = 0;
+    var client_open: usize = 0;
+    var max_handshakes_per_cycle: u64 = 0;
+    const deadline = util.now() + 20 * std.time.ns_per_s;
+    while (server_open < n or client_open < n) {
+        if (util.now() > deadline) return error.Timeout;
+        server.poll(1);
+        var opened_now: u64 = 0;
+        while (server.next()) |ev| if (ev == .opened) {
+            server_open += 1;
+            opened_now += 1;
+        };
+        max_handshakes_per_cycle = @max(max_handshakes_per_cycle, opened_now);
+        client.poll(1);
+        while (client.next()) |ev| if (ev == .opened) {
+            client_open += 1;
+        };
+    }
+    // A TLS 1.3 server handshake takes two steps here (ClientHello, then
+    // the client's Finished), so at most two sessions can open per cycle.
+    try std.testing.expect(max_handshakes_per_cycle <= 2);
+}

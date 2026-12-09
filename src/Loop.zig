@@ -49,6 +49,10 @@ pub const Options = struct {
     sweep_interval_ms: u32 = 100,
     /// Connections accepted per listener per `poll`.
     accept_batch: u32 = 64,
+    /// TLS handshake steps per `poll`. Each can cost a millisecond of key
+    /// exchange and signature work, so this bounds how long a burst of new
+    /// connections can delay traffic on open ones.
+    handshakes_per_poll: u32 = 16,
 };
 
 pub const ConnOptions = struct {
@@ -318,6 +322,7 @@ const Connection = struct {
     dirty: Link = .{},
     blocked: Link = .{},
     starved: Link = .{},
+    deferred: Link = .{},
     reap: Link = .{},
 
     fn idleTimeoutNs(c: *const Connection) i64 {
@@ -365,6 +370,8 @@ ready: List("ready") = .{},
 dirty: List("dirty") = .{},
 blocked: List("blocked") = .{},
 starved: List("starved") = .{},
+/// Handshakes waiting for the next poll's handshake budget.
+deferred: List("deferred") = .{},
 reap: List("reap") = .{},
 active: ?*Connection = null,
 /// The message returned last, consumed at the next `next` or `poll`.
@@ -372,6 +379,7 @@ current: ?struct { conn: *Connection, len: u32 } = null,
 /// The connection whose `closed` event was returned last.
 retiring: ?*Connection = null,
 budget: u32 = 0,
+handshake_budget: u32 = 0,
 now: i64,
 next_sweep: i64 = std.math.maxInt(i64),
 handshaking: u32 = 0,
@@ -442,7 +450,7 @@ pub fn pollFd(loop: *const Loop) sys.fd_t {
 
 /// Milliseconds until the loop needs `poll` for deadlines, or -1 for none.
 pub fn timeoutMs(loop: *const Loop) i32 {
-    if (loop.ready.head != null or loop.event_head < loop.events.items.len) return 0;
+    if (loop.ready.head != null or loop.deferred.head != null or loop.event_head < loop.events.items.len) return 0;
     if (loop.next_sweep == std.math.maxInt(i64)) return -1;
     const ns = @max(0, loop.next_sweep - sys.now());
     return @intCast(@min(std.math.maxInt(i32), @divFloor(ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
@@ -977,6 +985,7 @@ fn destroy(loop: *Loop, c: *Connection) void {
     loop.dirty.remove(c);
     loop.blocked.remove(c);
     loop.starved.remove(c);
+    loop.deferred.remove(c);
     loop.reap.remove(c);
     if (loop.active == c) loop.active = null;
     if (loop.current) |cur| if (cur.conn == c) {
@@ -1027,6 +1036,7 @@ fn fail(loop: *Loop, c: *Connection, reason: CloseReason) void {
     loop.dirty.remove(c);
     loop.blocked.remove(c);
     loop.starved.remove(c);
+    loop.deferred.remove(c);
     if (c.announced) {
         if (was_opened) loop.stats.closed += 1;
         loop.pushEvent(.{ .closed = .{
@@ -1192,6 +1202,8 @@ pub fn poll(loop: *Loop, timeout_ms: i32) void {
     loop.stats.polls += 1;
     loop.flushDirty();
     loop.budget = loop.options.max_events_per_poll;
+    loop.handshake_budget = loop.options.handshakes_per_poll;
+    while (loop.deferred.pop()) |c| loop.ready.push(c);
 
     var timeout = timeout_ms;
     if (loop.ready.head != null or loop.event_head < loop.events.items.len) {
@@ -1291,13 +1303,13 @@ pub fn next(loop: *Loop) ?Event {
             }
             // Leftover work: make the epoll descriptor readable so loops
             // embedded elsewhere come back promptly.
-            if (loop.ready.head != null) loop.wake();
+            if (loop.ready.head != null or loop.deferred.head != null) loop.wake();
             return null;
         }
         const c = loop.active orelse loop.ready.pop() orelse return null;
         loop.active = c;
+        loop.budget -= 1;
         if (loop.pump(c)) |ev| {
-            loop.budget -= 1;
             c.turn += 1;
             if (c.turn >= messages_per_turn) {
                 c.turn = 0;
@@ -1337,6 +1349,11 @@ fn pump(loop: *Loop, c: *Connection) ?Event {
             }
         },
         .handshake => {
+            if (loop.handshake_budget == 0) {
+                loop.deferred.push(c);
+                return null;
+            }
+            loop.handshake_budget -= 1;
             const s = c.session.?;
             const status = s.handshake() catch |err| {
                 loop.fail(c, switch (err) {

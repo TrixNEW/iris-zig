@@ -48,7 +48,8 @@ pub fn build(b: *std.Build) void {
     b.installFile("include/iris.h", "include/iris.h");
 
     const test_step = b.step("test", "Run unit, integration and C ABI tests");
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = iris })).step);
+    const unit_run = b.addRunArtifact(b.addTest(.{ .root_module = iris }));
+    test_step.dependOn(&unit_run.step);
 
     const integration = b.createModule(.{
         .root_source_file = b.path("tests/root.zig"),
@@ -57,7 +58,13 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = sanitize_thread,
     });
     integration.addImport("iris", iris);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = integration })).step);
+    const integration_run = b.addRunArtifact(b.addTest(.{ .root_module = integration }));
+    test_step.dependOn(&integration_run.step);
+    // `zig build fuzz -Doptimize=ReleaseSafe --fuzz` explores the fuzz targets
+    // with coverage guidance; Debug builds carry no instrumentation.
+    const fuzz_step = b.step("fuzz", "Run the tests that hold the fuzz targets");
+    fuzz_step.dependOn(&unit_run.step);
+    fuzz_step.dependOn(&integration_run.step);
 
     const c_test = cProgram(b, "c-abi-test", "tests/c/abi_test.c", static_lib, target, optimize);
     const c_run = b.addRunArtifact(c_test);

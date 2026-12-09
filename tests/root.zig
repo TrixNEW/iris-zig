@@ -3,4 +3,5 @@ test {
     _ = @import("tls.zig");
     _ = @import("protocol.zig");
     _ = @import("lifecycle.zig");
+    _ = @import("fuzz.zig");
 }

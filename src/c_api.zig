@@ -173,6 +173,7 @@ export fn iris_loop_create(options: ?*const h.iris_loop_options, out: ?*?*h.iris
         .accept_batch = orDefault(o.accept_batch, d.accept_batch),
         .max_send_queue_bytes = orDefault(o.max_send_queue_bytes, d.max_send_queue_bytes),
         .max_receive_buffer_bytes = orDefault(o.max_receive_buffer_bytes, d.max_receive_buffer_bytes),
+        .handshakes_per_poll = orDefault(o.handshakes_per_poll, d.handshakes_per_poll),
     }) catch |err| return status(err);
     dst.* = @ptrCast(loop);
     return h.IRIS_OK;

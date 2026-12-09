@@ -78,6 +78,8 @@ typedef struct iris_loop_options {
     uint32_t accept_batch;
     uint64_t max_send_queue_bytes;
     uint64_t max_receive_buffer_bytes;
+    uint32_t handshakes_per_poll;
+    uint32_t reserved0;
 } iris_loop_options;
 
 /* options may be NULL for defaults. */
