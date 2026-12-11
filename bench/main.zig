@@ -199,6 +199,8 @@ const Env = struct {
     client: *iris.Loop,
     thread: std.Thread,
     opened: std.atomic.Value(u32) = .init(0),
+    /// Server-side closes other than a graceful close by the client.
+    unexpected_closes: std.atomic.Value(u32) = .init(0),
     endpoint: iris.Endpoint,
     security: iris.Security,
     conns: std.ArrayList(iris.Conn) = .empty,
@@ -240,7 +242,10 @@ const Env = struct {
             while (env.server.next()) |ev| switch (ev) {
                 .message => |m| env.sink.message(m.data),
                 .opened => opened += 1,
-                .closed => opened -|= 1,
+                .closed => |c| {
+                    opened -|= 1;
+                    if (c.reason != .peer) _ = env.unexpected_closes.fetchAdd(1, .monotonic);
+                },
                 .writable => {},
             };
             env.opened.store(opened, .release);
@@ -629,8 +634,11 @@ fn run(result: anyerror!void, comptime fmt: []const u8, args: anytype) void {
 pub fn main(init: std.process.Init.Minimal) !void {
     var args = init.args.iterate();
     _ = args.next();
+    var soak_s: ?u64 = null;
     while (args.next()) |a| {
-        if (std.mem.eql(u8, a, "--quick")) {
+        if (std.mem.eql(u8, a, "--soak")) {
+            soak_s = std.fmt.parseInt(u64, args.next() orelse return error.MissingSoakSeconds, 10) catch return error.BadSoakSeconds;
+        } else if (std.mem.eql(u8, a, "--quick")) {
             duration_ns = ns_per_s;
             warmup_ns = ns_per_s / 2;
         } else filter = a;
@@ -656,6 +664,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         _ = linux.unlinkat(linux.AT.FDCWD, dir, linux.AT.REMOVEDIR);
     }
     pki = try Pki.init();
+    if (soak_s) |seconds| return soak(seconds);
 
     const all = [_]Transport{ .raw_unix, .raw_tcp, .unix, .tcp, .tls };
     const iris_transports = [_]Transport{ .unix, .tcp, .tls };
@@ -690,4 +699,178 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (!selected("connect {t}", .{t})) continue;
         run(irisConnect(t, if (t == .tls) 2000 else 5000, 64), "{t} | - | 64", .{t});
     }
+}
+
+// ---------------------------------------------------------------------------
+// Soak: steady mixed traffic with connection churn over Unix and TLS,
+// checking that memory and descriptors stay flat and nothing is lost.
+
+fn statusKiB(field: []const u8) u64 {
+    var buf: [4096]u8 = undefined;
+    const fd = linux.open("/proc/self/status", .{ .CLOEXEC = true }, 0);
+    if (linux.errno(fd) != .SUCCESS) return 0;
+    defer _ = linux.close(@intCast(fd));
+    const n = linux.read(@intCast(fd), &buf, buf.len);
+    if (linux.errno(n) != .SUCCESS) return 0;
+    const at = std.mem.indexOf(u8, buf[0..n], field) orelse return 0;
+    var it = std.mem.tokenizeAny(u8, buf[at + field.len .. n], " \t\n");
+    return std.fmt.parseInt(u64, it.next() orelse return 0, 10) catch 0;
+}
+
+fn openFds() usize {
+    const fd = linux.open("/proc/self/fd", .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(fd) != .SUCCESS) return 0;
+    defer _ = linux.close(@intCast(fd));
+    var buf: [8192]u8 align(8) = undefined;
+    var count: usize = 0;
+    while (true) {
+        const n = linux.getdents64(@intCast(fd), &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS or n == 0) break;
+        var off: usize = 0;
+        while (off < n) {
+            const reclen = std.mem.readInt(u16, buf[off + 16 ..][0..2], .little);
+            if (buf[off + 19] != '.') count += 1;
+            off += reclen;
+        }
+    }
+    return count - 1; // the directory itself
+}
+
+const Soak = struct {
+    env: *Env,
+    sent: u64 = 0,
+    refused: u64 = 0,
+    churned: u64 = 0,
+    accepted: u64 = 0,
+    closed: u64 = 0,
+    failures: u64 = 0,
+
+    fn onEvents(s: *Soak) void {
+        while (s.env.client.next()) |ev| switch (ev) {
+            .closed => |c| {
+                s.closed += 1;
+                const d = c.delivery;
+                s.accepted += d.accepted;
+                // Graceful closes by this side: everything accepted was
+                // consumed by the peer application.
+                if (c.reason != .local or d.acknowledged != d.accepted or d.transmitted != d.accepted) {
+                    s.failures += 1;
+                    print("unexpected close: {t} accepted {d} transmitted {d} acknowledged {d}\n", .{ c.reason, d.accepted, d.transmitted, d.acknowledged });
+                }
+            },
+            else => {},
+        };
+    }
+};
+
+fn soak(seconds: u64) !void {
+    const n = 100;
+    const rate = 5000; // messages per second per transport
+    const sizes = [_]usize{ 16, 200, 1500, 16384 };
+    const msg = try gpa.alloc(u8, sizes[sizes.len - 1]);
+    defer gpa.free(msg);
+    @memset(msg, 0x5a);
+
+    var sides: [2]Soak = .{ .{ .env = try Env.create(.unix, false) }, .{ .env = try Env.create(.tls, false) } };
+    defer for (sides) |s| s.env.destroy();
+    for (sides) |s| try s.env.connect(n);
+
+    var rss: std.ArrayList(u64) = .empty;
+    defer rss.deinit(gpa);
+    var fds: std.ArrayList(usize) = .empty;
+    defer fds.deinit(gpa);
+    print("| t s | RSS MiB | fds | client buffers KiB | messages received |\n|---|---|---|---|---|\n", .{});
+    const t0 = now();
+    const end = t0 + seconds * ns_per_s;
+    var next_sample = t0;
+    var next_churn = t0;
+    while (true) {
+        const t = now();
+        if (t >= next_sample) {
+            next_sample += 10 * ns_per_s;
+            var buffers: u64 = 0;
+            var received: u64 = 0;
+            for (sides) |s| {
+                const st = s.env.client.getStats();
+                buffers += st.buffer_bytes + st.send_queue_bytes;
+                received += s.env.sink.messages.load(.acquire);
+            }
+            try rss.append(gpa, statusKiB("VmRSS:"));
+            try fds.append(gpa, openFds());
+            print("| {d} | {d:.1} | {d} | {d} | {d} |\n", .{ (t - t0) / ns_per_s, @as(f64, @floatFromInt(rss.getLast())) / 1024, fds.getLast(), buffers / 1024, received });
+        }
+        if (t >= end) break;
+        for (&sides) |*s| {
+            const due = (t - t0) * rate / ns_per_s;
+            while (s.sent < due) : (s.sent += 1) {
+                const c = s.env.conns.items[s.sent % n];
+                _ = s.env.client.send(c, msg[0..sizes[s.sent % sizes.len]]) catch |err| switch (err) {
+                    error.WouldBlock, error.NotOpen => {
+                        s.refused += 1;
+                        continue;
+                    },
+                    else => return err,
+                };
+            }
+            // Replace one connection every 100 ms.
+            if (t >= next_churn) {
+                const i = s.churned % n;
+                s.env.client.close(s.env.conns.items[i], .graceful);
+                s.env.conns.items[i] = try s.env.client.connect(.{ .endpoint = s.env.endpoint, .security = s.env.security, .conn = conn_options, .user = i });
+                s.churned += 1;
+            }
+        }
+        if (t >= next_churn) next_churn += 100 * ns_per_ms;
+        sides[0].env.client.poll(1);
+        sides[0].onEvents();
+        sides[1].env.client.poll(0);
+        sides[1].onEvents();
+    }
+
+    // Close everything gracefully; every accepted message must arrive.
+    var expected: u64 = 0;
+    for (&sides) |*s| {
+        for (s.env.conns.items) |c| s.env.client.close(c, .graceful);
+        expected += s.churned + n;
+    }
+    const deadline = now() + 30 * ns_per_s;
+    while (sides[0].closed + sides[1].closed < expected and now() < deadline) {
+        for (&sides) |*s| {
+            s.env.client.poll(1);
+            s.onEvents();
+        }
+    }
+    var failed = false;
+    for (sides, [_][]const u8{ "unix", "tls" }) |s, name| {
+        const got = s.env.sink.messages.load(.acquire);
+        const unexpected = s.env.unexpected_closes.load(.acquire);
+        print("{s}: sent {d} (refused {d}), accepted {d}, received {d}, connections replaced {d}, client-side failures {d}, server-side unexpected closes {d}\n", .{ name, s.sent - s.refused, s.refused, s.accepted, got, s.churned, s.failures, unexpected });
+        if (got != s.accepted or s.failures != 0 or unexpected != 0) failed = true;
+    }
+    if (sides[0].closed + sides[1].closed != expected) {
+        print("only {d} of {d} connections closed\n", .{ sides[0].closed + sides[1].closed, expected });
+        failed = true;
+    }
+    // Flat resources: the last third of the samples against the first.
+    const third = rss.items.len / 3;
+    if (third > 0) {
+        var first: u64 = 0;
+        var last: u64 = 0;
+        var first_fds: usize = 0;
+        var last_fds: usize = 0;
+        for (rss.items[0..third], fds.items[0..third]) |r, f| {
+            first += r;
+            first_fds = @max(first_fds, f);
+        }
+        for (rss.items[rss.items.len - third ..], fds.items[fds.items.len - third ..]) |r, f| {
+            last += r;
+            last_fds = @max(last_fds, f);
+        }
+        first /= third;
+        last /= third;
+        print("RSS first third {d} KiB, last third {d} KiB; descriptors {d} -> {d}\n", .{ first, last, first_fds, last_fds });
+        if (last > first + first / 10 + 4096 or last_fds > first_fds + 8) failed = true;
+    }
+    print("soak {s}\n", .{if (failed) "FAILED" else "passed"});
+    if (failed) return error.SoakFailed;
 }
