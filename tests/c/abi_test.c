@@ -135,6 +135,10 @@ int main(void) {
     iris_conn_options co = {0};
     co.struct_size = sizeof co;
     co.heartbeat_ms = UINT32_MAX;
+    /* Values a socket option cannot take are refused, not truncated. */
+    co.tcp_keepalive_interval_s = UINT32_MAX;
+    CHECK(iris_connect_unix(loop, path, NULL, &co, 42, &s.client) == IRIS_E_INVALID_ARGUMENT);
+    co.tcp_keepalive_interval_s = 0;
     CHECK(iris_connect_unix(loop, path, NULL, &co, 42, &s.client) == IRIS_OK);
     CHECK(s.client != 0);
     CHECK(iris_send(loop, s.client, "x", 1, NULL) == IRIS_E_NOT_OPEN);

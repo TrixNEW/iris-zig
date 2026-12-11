@@ -157,3 +157,47 @@ test "quiet connections are acknowledged by the sweep, across budget-limited pas
     };
     try util.runUntil(loop, Acked{ .loop = loop, .clients = &clients }, Acked.handle, Acked.done, 3000);
 }
+
+test "external mode: driven only through pollFd and timeoutMs" {
+    const linux = std.os.linux;
+    var dir = try util.TmpDir.init();
+    defer dir.deinit();
+    var path_buf: [128]u8 = undefined;
+    const path = dir.join(&path_buf, "ext.sock");
+    const loop = try iris.Loop.init(gpa, .{});
+    defer loop.deinit();
+    _ = try loop.listen(.{ .endpoint = .{ .unix = path }, .security = .{ .unix = .{} } });
+    var e: Echo = .{ .loop = loop };
+    defer e.rec.deinit();
+
+    // The application's own event loop, with the Iris loop embedded.
+    const outer: i32 = @intCast(linux.epoll_create1(linux.EPOLL.CLOEXEC));
+    defer _ = linux.close(outer);
+    var reg: linux.epoll_event = .{ .events = linux.EPOLL.IN, .data = .{ .u64 = 1 } };
+    try std.testing.expectEqual(@as(usize, 0), linux.epoll_ctl(outer, linux.EPOLL.CTL_ADD, loop.pollFd(), &reg));
+    const Driver = struct {
+        fn step(l: *iris.Loop, ep: i32, echo: *Echo) !void {
+            var evs: [4]linux.epoll_event = undefined;
+            // Capped only so a missed wakeup fails the deadline instead of hanging.
+            const t = l.timeoutMs();
+            _ = linux.epoll_wait(ep, &evs, evs.len, if (t < 0 or t > 1000) 1000 else t);
+            l.poll(0);
+            while (l.next()) |ev| try echo.handle(l, ev);
+        }
+    };
+
+    e.client = try loop.connect(.{ .endpoint = .{ .unix = path }, .security = .{ .unix = .{} } });
+    const deadline = util.now() + 5 * std.time.ns_per_s;
+    while (!opened(&e)) {
+        if (util.now() > deadline) return error.Timeout;
+        try Driver.step(loop, outer, &e);
+    }
+    // Lockstep round trips, each reply produced while draining events.
+    for (0..200) |i| {
+        _ = try loop.send(e.client, "ping");
+        while (e.rec.messages.items.len <= i) {
+            if (util.now() > deadline) return error.Timeout;
+            try Driver.step(loop, outer, &e);
+        }
+    }
+}

@@ -335,3 +335,16 @@ test "paused connections do not idle out, and queued sends need a poll now" {
     _ = try f.loop.send(conn, "x");
     try std.testing.expectEqual(@as(i32, 0), f.loop.timeoutMs());
 }
+
+test "out-of-range connection options are refused" {
+    const f = try Fixture.init(.{}, .{});
+    defer f.deinit();
+    for ([_]iris.ConnOptions{
+        .{ .send_high_watermark = iris.ConnOptions.max_send_watermark + 1 },
+        .{ .tcp_keepalive_idle_s = std.math.maxInt(c_int) + 1 },
+        .{ .receive_buffer_bytes = std.math.maxInt(u32) },
+        .{ .send_low_watermark = 2, .send_high_watermark = 1 },
+    }) |conn| {
+        try std.testing.expectError(error.InvalidOptions, f.loop.connect(.{ .endpoint = .{ .unix = f.path }, .security = .{ .unix = .{} }, .conn = conn }));
+    }
+}
