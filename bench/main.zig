@@ -573,7 +573,7 @@ fn rawLatency(t: Transport, size: usize, rate: u64) !void {
         }
         while (now() < due) std.atomic.spinLoopHint();
         t_now = now();
-        if (t_now - due > ns_per_ms) late += 1;
+        if (due >= t0 + warmup_ns and t_now - due > ns_per_ms) late += 1;
         std.mem.writeInt(u64, frame[4..12], due, .little);
         try r.writeAll(frame);
     }
