@@ -44,13 +44,19 @@ fn status(err: anyerror) c_int {
 }
 
 /// Copies a caller's versioned options struct, zero-filling fields newer
-/// than the caller knows. Null means all defaults.
+/// than the caller knows. Null means all defaults. A larger struct from a
+/// newer header is accepted only if the fields this library does not know
+/// are zero, so a requested option is never silently ignored.
 fn readOptions(comptime T: type, p: ?*const T) error{InvalidArgument}!T {
     var v = std.mem.zeroes(T);
     const ptr = p orelse return v;
     if (ptr.struct_size < @sizeOf(u32)) return error.InvalidArgument;
+    const bytes: [*]const u8 = @ptrCast(ptr);
+    if (ptr.struct_size > @sizeOf(T)) {
+        for (bytes[@sizeOf(T)..ptr.struct_size]) |b| if (b != 0) return error.InvalidArgument;
+    }
     const n = @min(ptr.struct_size, @sizeOf(T));
-    @memcpy(std.mem.asBytes(&v)[0..n], @as([*]const u8, @ptrCast(ptr))[0..n]);
+    @memcpy(std.mem.asBytes(&v)[0..n], bytes[0..n]);
     v.struct_size = @sizeOf(T);
     return v;
 }
@@ -282,7 +288,7 @@ export fn iris_listen_unix(
             .unix = .{ .mode = orDefault(b.mode, 0o600), .allow_shared_directory = b.allow_shared_directory != 0 },
             .backlog = orDefault(b.backlog, 1024),
         }) catch |err| break :blk err;
-        dst.* = @intFromEnum(listener);
+        dst.* = @backingInt(listener);
     });
 }
 
@@ -305,7 +311,7 @@ export fn iris_listen_tcp(
             .reuse_port = flags & h.IRIS_TCP_REUSE_PORT != 0,
             .ipv6_only = flags & h.IRIS_TCP_DUAL_STACK == 0,
         }) catch |err| break :blk err;
-        dst.* = @intFromEnum(listener);
+        dst.* = @backingInt(listener);
     });
 }
 
@@ -331,23 +337,23 @@ export fn iris_listen_fd(
             .security = security,
             .conn = connOptions(options) catch |err| break :blk err,
         }) catch |err| break :blk err;
-        dst.* = @intFromEnum(listener);
+        dst.* = @backingInt(listener);
     });
 }
 
 export fn iris_listener_close(loop: ?*h.iris_loop, listener: h.iris_listener) void {
-    if (loopOf(loop)) |l| l.closeListener(@enumFromInt(listener));
+    if (loopOf(loop)) |l| l.closeListener(@fromBackingInt(@intCast(listener)));
 }
 
 export fn iris_listener_fd(loop: ?*h.iris_loop, listener: h.iris_listener) c_int {
     const l = loopOf(loop) orelse return h.IRIS_E_INVALID_ARGUMENT;
-    return l.listenerFd(@enumFromInt(listener)) orelse h.IRIS_E_INVALID_HANDLE;
+    return l.listenerFd(@fromBackingInt(@intCast(listener))) orelse h.IRIS_E_INVALID_HANDLE;
 }
 
 export fn iris_listener_port(loop: ?*h.iris_loop, listener: h.iris_listener, out: ?*u16) c_int {
     const l = loopOf(loop) orelse return h.IRIS_E_INVALID_ARGUMENT;
     const dst = out orelse return h.IRIS_E_INVALID_ARGUMENT;
-    const address = l.listenerAddress(@enumFromInt(listener)) orelse return h.IRIS_E_INVALID_HANDLE;
+    const address = l.listenerAddress(@fromBackingInt(@intCast(listener))) orelse return h.IRIS_E_INVALID_HANDLE;
     dst.* = address.getPort();
     return h.IRIS_OK;
 }
@@ -369,7 +375,7 @@ export fn iris_connect_unix(
             .conn = connOptions(options) catch |err| break :blk err,
             .user = user,
         }) catch |err| break :blk err;
-        dst.* = @intFromEnum(conn);
+        dst.* = @backingInt(conn);
     });
 }
 
@@ -392,14 +398,14 @@ export fn iris_connect_tcp(
             .conn = connOptions(options) catch |err| break :blk err,
             .user = user,
         }) catch |err| break :blk err;
-        dst.* = @intFromEnum(conn);
+        dst.* = @backingInt(conn);
     });
 }
 
 export fn iris_send(loop: ?*h.iris_loop, conn: h.iris_conn, data: ?*const anyopaque, len: usize, seq: ?*u64) c_int {
     const l = loopOf(loop) orelse return h.IRIS_E_INVALID_ARGUMENT;
     const bytes: []const u8 = if (len == 0) &.{} else @as([*]const u8, @ptrCast(data orelse return h.IRIS_E_INVALID_ARGUMENT))[0..len];
-    const n = l.send(@enumFromInt(conn), bytes) catch |err| return status(err);
+    const n = l.send(@fromBackingInt(@intCast(conn)), bytes) catch |err| return status(err);
     if (seq) |s| s.* = n;
     return h.IRIS_OK;
 }
@@ -407,29 +413,29 @@ export fn iris_send(loop: ?*h.iris_loop, conn: h.iris_conn, data: ?*const anyopa
 export fn iris_close(loop: ?*h.iris_loop, conn: h.iris_conn, mode: c_int) c_int {
     const l = loopOf(loop) orelse return h.IRIS_E_INVALID_ARGUMENT;
     if (mode != h.IRIS_CLOSE_MODE_GRACEFUL and mode != h.IRIS_CLOSE_MODE_ABORT) return h.IRIS_E_INVALID_ARGUMENT;
-    if (l.delivery(@enumFromInt(conn)) == null) return h.IRIS_E_INVALID_HANDLE;
-    l.close(@enumFromInt(conn), if (mode == h.IRIS_CLOSE_MODE_ABORT) .abort else .graceful);
+    if (l.delivery(@fromBackingInt(@intCast(conn))) == null) return h.IRIS_E_INVALID_HANDLE;
+    l.close(@fromBackingInt(@intCast(conn)), if (mode == h.IRIS_CLOSE_MODE_ABORT) .abort else .graceful);
     return h.IRIS_OK;
 }
 
 export fn iris_set_paused(loop: ?*h.iris_loop, conn: h.iris_conn, paused: c_int) c_int {
     const l = loopOf(loop) orelse return h.IRIS_E_INVALID_ARGUMENT;
-    if (l.delivery(@enumFromInt(conn)) == null) return h.IRIS_E_INVALID_HANDLE;
-    l.setPaused(@enumFromInt(conn), paused != 0);
+    if (l.delivery(@fromBackingInt(@intCast(conn))) == null) return h.IRIS_E_INVALID_HANDLE;
+    l.setPaused(@fromBackingInt(@intCast(conn)), paused != 0);
     return h.IRIS_OK;
 }
 
 export fn iris_set_user(loop: ?*h.iris_loop, conn: h.iris_conn, user: u64) c_int {
     const l = loopOf(loop) orelse return h.IRIS_E_INVALID_ARGUMENT;
-    if (l.delivery(@enumFromInt(conn)) == null) return h.IRIS_E_INVALID_HANDLE;
-    l.setUser(@enumFromInt(conn), user);
+    if (l.delivery(@fromBackingInt(@intCast(conn))) == null) return h.IRIS_E_INVALID_HANDLE;
+    l.setUser(@fromBackingInt(@intCast(conn)), user);
     return h.IRIS_OK;
 }
 
 export fn iris_queued(loop: ?*h.iris_loop, conn: h.iris_conn, out: ?*u32) c_int {
     const l = loopOf(loop) orelse return h.IRIS_E_INVALID_ARGUMENT;
     const dst = out orelse return h.IRIS_E_INVALID_ARGUMENT;
-    dst.* = l.queued(@enumFromInt(conn)) orelse return h.IRIS_E_INVALID_HANDLE;
+    dst.* = l.queued(@fromBackingInt(@intCast(conn))) orelse return h.IRIS_E_INVALID_HANDLE;
     return h.IRIS_OK;
 }
 
@@ -440,15 +446,15 @@ fn delivery(d: iris.Delivery) h.iris_delivery {
 export fn iris_delivery_info(loop: ?*h.iris_loop, conn: h.iris_conn, out: ?*h.iris_delivery) c_int {
     const l = loopOf(loop) orelse return h.IRIS_E_INVALID_ARGUMENT;
     const dst = out orelse return h.IRIS_E_INVALID_ARGUMENT;
-    dst.* = delivery(l.delivery(@enumFromInt(conn)) orelse return h.IRIS_E_INVALID_HANDLE);
+    dst.* = delivery(l.delivery(@fromBackingInt(@intCast(conn))) orelse return h.IRIS_E_INVALID_HANDLE);
     return h.IRIS_OK;
 }
 
 export fn iris_peer_info(loop: ?*h.iris_loop, conn: h.iris_conn, out: ?*h.iris_peer) c_int {
     const l = loopOf(loop) orelse return h.IRIS_E_INVALID_ARGUMENT;
     const dst = out orelse return h.IRIS_E_INVALID_ARGUMENT;
-    const peer = l.peer(@enumFromInt(conn)) orelse
-        return if (l.delivery(@enumFromInt(conn)) == null) h.IRIS_E_INVALID_HANDLE else h.IRIS_E_NOT_OPEN;
+    const peer = l.peer(@fromBackingInt(@intCast(conn))) orelse
+        return if (l.delivery(@fromBackingInt(@intCast(conn))) == null) h.IRIS_E_INVALID_HANDLE else h.IRIS_E_NOT_OPEN;
     dst.* = std.mem.zeroes(h.iris_peer);
     switch (peer) {
         .unix => |cred| {
@@ -491,13 +497,13 @@ export fn iris_next(loop: ?*h.iris_loop, out: ?*h.iris_event) c_int {
     switch (ev) {
         .opened => |o| {
             dst.type = h.IRIS_EVENT_OPENED;
-            dst.conn = @intFromEnum(o.conn);
+            dst.conn = @backingInt(o.conn);
             dst.user = o.user;
-            dst.listener = if (o.listener) |li| @intFromEnum(li) else 0;
+            dst.listener = if (o.listener) |li| @backingInt(li) else 0;
         },
         .message => |m| {
             dst.type = h.IRIS_EVENT_MESSAGE;
-            dst.conn = @intFromEnum(m.conn);
+            dst.conn = @backingInt(m.conn);
             dst.user = m.user;
             dst.data = m.data.ptr;
             dst.len = m.data.len;
@@ -505,14 +511,14 @@ export fn iris_next(loop: ?*h.iris_loop, out: ?*h.iris_event) c_int {
         },
         .writable => |w| {
             dst.type = h.IRIS_EVENT_WRITABLE;
-            dst.conn = @intFromEnum(w.conn);
+            dst.conn = @backingInt(w.conn);
             dst.user = w.user;
         },
         .closed => |c| {
             dst.type = h.IRIS_EVENT_CLOSED;
-            dst.conn = @intFromEnum(c.conn);
+            dst.conn = @backingInt(c.conn);
             dst.user = c.user;
-            dst.reason = @intFromEnum(c.reason);
+            dst.reason = @backingInt(c.reason);
             dst.code = c.code;
             dst.delivery = delivery(c.delivery);
         },
@@ -526,6 +532,6 @@ comptime {
         const name = @tagName(reason);
         var upper: [name.len]u8 = undefined;
         _ = std.ascii.upperString(&upper, name);
-        if (@field(h, "IRIS_CLOSE_" ++ upper) != @intFromEnum(reason)) @compileError("close reason mismatch: " ++ name);
+        if (@field(h, "IRIS_CLOSE_" ++ upper) != @backingInt(reason)) @compileError("close reason mismatch: " ++ name);
     }
 }
