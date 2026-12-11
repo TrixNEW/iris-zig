@@ -16,6 +16,7 @@ pub const Authorization = struct {
     any_verified: bool = false,
     /// Subject alternative names to allow: DNS names (compared without
     /// regard to ASCII case) or URIs such as SPIFFE IDs (compared exactly).
+    /// A rule containing ':' only matches URIs.
     names: []const []const u8 = &.{},
     /// SHA-256 digests of allowed SubjectPublicKeyInfo DER encodings.
     spki_sha256: []const [32]u8 = &.{},
@@ -33,7 +34,8 @@ pub const Authorization = struct {
 pub const Peer = extern struct {
     spki_sha256: [32]u8,
     /// The subject alternative name that matched a `names` rule, else the
-    /// first DNS or URI name in the certificate; may be empty.
+    /// first DNS or URI name in the certificate; empty if there is none or
+    /// it is longer than 255 bytes. Bytes after `name_len` are zero.
     name_len: u8,
     name: [255]u8,
 
@@ -192,7 +194,8 @@ pub const Context = struct {
             if (item.buf.p == null or (tag != dns_tag and tag != uri_tag)) continue;
             const value = item.buf.p[0..item.buf.len];
             const matched = for (a.names) |name| {
-                if (tag == dns_tag and std.ascii.eqlIgnoreCase(name, value)) break true;
+                // DNS names cannot contain ':', so URI rules never match them.
+                if (tag == dns_tag and std.mem.indexOfScalar(u8, name, ':') == null and std.ascii.eqlIgnoreCase(name, value)) break true;
                 if (tag == uri_tag and std.mem.eql(u8, name, value)) break true;
             } else false;
             if (matched or peer.name_len == 0) setName(peer, value);
@@ -210,10 +213,16 @@ pub const Context = struct {
     const dns_tag = c.MBEDTLS_ASN1_CONTEXT_SPECIFIC | c.MBEDTLS_X509_SAN_DNS_NAME;
     const uri_tag = c.MBEDTLS_ASN1_CONTEXT_SPECIFIC | c.MBEDTLS_X509_SAN_UNIFORM_RESOURCE_IDENTIFIER;
 
+    /// Names too long to report whole are not reported at all, so a
+    /// truncated name can never be mistaken for another identity.
     fn setName(peer: *Peer, value: []const u8) void {
-        const n: u8 = @intCast(@min(value.len, peer.name.len));
-        @memcpy(peer.name[0..n], value[0..n]);
-        peer.name_len = n;
+        if (value.len > peer.name.len) {
+            peer.name_len = 0;
+            return;
+        }
+        @memcpy(peer.name[0..value.len], value);
+        @memset(peer.name[value.len..], 0);
+        peer.name_len = @intCast(value.len);
     }
 };
 
@@ -246,7 +255,7 @@ pub const Session = struct {
     eof: bool = false,
     blocks_out: u64 = 0,
     blocks_in: u64 = 0,
-    peer: Peer = undefined,
+    peer: Peer = std.mem.zeroes(Peer),
 
     pub fn init(s: *Session, ctx: *Context, fd: sys.fd_t) error{OutOfMemory}!void {
         s.* = .{ .ssl = undefined, .ctx = ctx.acquire(), .fd = fd };

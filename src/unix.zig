@@ -176,14 +176,30 @@ pub fn bindListener(path: []const u8, options: BindOptions) BindError!Bound {
         .NOENT => return error.UnsafePath,
         else => return error.SystemResources,
     }
-    errdefer _ = sys.unlinkat(b.dir, name_z);
+    errdefer switch (sys.statxAt(b.dir, name_z, linux.AT.SYMLINK_NOFOLLOW)) {
+        .ok => |st| if (linux.S.ISSOCK(st.mode) and st.uid == euid) {
+            _ = sys.unlinkat(b.dir, name_z);
+        },
+        .err => {},
+    };
     // Nobody can connect before listen(), so the mode is final before the
-    // socket accepts anything.
-    if (sys.fchmodat(b.dir, name_z, options.mode) != .SUCCESS) return error.Unexpected;
-    b.ino = switch (sys.statxAt(b.dir, name_z, linux.AT.SYMLINK_NOFOLLOW)) {
-        .ok => |st| st.ino,
+    // socket accepts anything. In a shared directory the name may have been
+    // swapped since bind, so pin the node, check it is our socket, and chmod
+    // that node rather than whatever the name resolves to.
+    const node = switch (sys.openat(b.dir, name_z, .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true }, 0)) {
+        .ok => |fd| fd,
+        .err => return error.UnsafePath,
+    };
+    defer sys.close(node);
+    const node_st = switch (sys.statxAt(node, "", linux.AT.EMPTY_PATH)) {
+        .ok => |st| st,
         .err => return error.Unexpected,
     };
+    if (!linux.S.ISSOCK(node_st.mode) or node_st.uid != euid) return error.UnsafePath;
+    var node_buf: [32:0]u8 = @splat(0);
+    _ = std.fmt.bufPrint(&node_buf, "/proc/self/fd/{d}", .{node}) catch unreachable;
+    if (sys.fchmodat(linux.AT.FDCWD, &node_buf, options.mode) != .SUCCESS) return error.Unexpected;
+    b.ino = node_st.ino;
     if (sys.listen(b.fd, options.backlog) != .SUCCESS) return error.SystemResources;
     return b;
 }
