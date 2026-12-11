@@ -416,10 +416,9 @@ fn irisConnect(t: Transport, total: u32, concurrency: u32) !void {
     }
     const elapsed = now() - t0;
     print("| {t} | {d} | {d} | {d:.0} | {d:.2} | {d:.2} | {d:.2} | {d} | {d:.0} |\n", .{
-        t,                                              total,                 concurrency,
-        @as(f64, @floatFromInt(total)) * ns_per_s / @as(f64, @floatFromInt(elapsed)),
-        ms(hist.percentile(0.5)),                       ms(hist.percentile(0.99)), ms(hist.max),
-        failed,                                         peakRssMiB(),
+        t,                                                                            total,                    concurrency,
+        @as(f64, @floatFromInt(total)) * ns_per_s / @as(f64, @floatFromInt(elapsed)), ms(hist.percentile(0.5)), ms(hist.percentile(0.99)),
+        ms(hist.max),                                                                 failed,                   peakRssMiB(),
     });
 }
 
@@ -487,8 +486,10 @@ const Raw = struct {
                 r.sink.message(buf[off + 4 ..][0..len]);
                 off += 4 + len;
             }
-            std.mem.copyForwards(u8, buf[0 .. have - off], buf[off..have]);
-            have -= off;
+            if (off > 0) {
+                std.mem.copyForwards(u8, buf[0 .. have - off], buf[off..have]);
+                have -= off;
+            }
         }
     }
 
@@ -594,17 +595,17 @@ fn reportThroughput(t: Transport, size: usize, n: u32, sent: u64, elapsed: u64, 
     const secs = @as(f64, @floatFromInt(elapsed)) / ns_per_s;
     const rate = @as(f64, @floatFromInt(sent)) / secs;
     print("| {t} | {d} | {d} | {d:.0} | {d:.1} | {d:.0} | {d:.0} | {d:.0} |\n", .{
-        t,     size,                                                 n,
-        rate,  rate * @as(f64, @floatFromInt(size)) / (1 << 20), pct(s_cpu, elapsed),
+        t,                   size,                                             n,
+        rate,                rate * @as(f64, @floatFromInt(size)) / (1 << 20), pct(s_cpu, elapsed),
         pct(c_cpu, elapsed), peakRssMiB(),
     });
 }
 
 fn reportLatency(t: Transport, size: usize, n: u32, rate: u64, h: *const Histogram, late: u64, s_cpu: u64, elapsed: u64) void {
     print("| {t} | {d} | {d} | {d} | {d} | {d:.1} | {d:.1} | {d:.1} | {d:.1} | {d:.1} | {d} | {d:.0} | {d:.0} |\n", .{
-        t,                         size,                      n,                          rate,                        h.total,
-        us(h.percentile(0.5)),     us(h.percentile(0.9)),     us(h.percentile(0.99)),     us(h.percentile(0.999)),     us(h.max),
-        late,                      pct(s_cpu, elapsed),       peakRssMiB(),
+        t,                     size,                  n,                      rate,                    h.total,
+        us(h.percentile(0.5)), us(h.percentile(0.9)), us(h.percentile(0.99)), us(h.percentile(0.999)), us(h.max),
+        late,                  pct(s_cpu, elapsed),   peakRssMiB(),
     });
 }
 
@@ -672,9 +673,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
         const r = if (t == .raw_unix or t == .raw_tcp) rawLatency(t, size, rate) else irisLatency(t, size, 1, rate);
         run(r, "{t} | {d} | 1 | {d}", .{ t, size, rate });
     };
-    for (iris_transports) |t| for ([_]u32{ 100, 1000, 10_000 }) |n| {
-        if (!selected("latency {t} 256 {d} 100000", .{ t, n })) continue;
-        run(irisLatency(t, 256, n, 100_000), "{t} | 256 | {d} | 100000", .{ t, n });
+    // Spread over many connections every message is a separate write, so the
+    // aggregate rates are lower than on one connection.
+    for (iris_transports) |t| for ([_]u32{ 100, 1000, 10_000 }) |n| for ([_]u64{ 10_000, 50_000 }) |rate| {
+        if (!selected("latency {t} 256 {d} {d}", .{ t, n, rate })) continue;
+        run(irisLatency(t, 256, n, rate), "{t} | 256 | {d} | {d}", .{ t, n, rate });
     };
 
     print("\n## Connection setup (connect to opened, then abort)\n\n| transport | connections | in flight | conn/s | p50 ms | p99 ms | max ms | failed | peak RSS MiB |\n|---|---|---|---|---|---|---|---|---|\n", .{});
