@@ -348,3 +348,25 @@ test "out-of-range connection options are refused" {
         try std.testing.expectError(error.InvalidOptions, f.loop.connect(.{ .endpoint = .{ .unix = f.path }, .security = .{ .unix = .{} }, .conn = conn }));
     }
 }
+
+test "input that arrived during a stall is read before deadlines are judged" {
+    const f = try Fixture.init(.{ .sweep_interval_ms = 10 }, .{ .drain_timeout_ms = 50 });
+    defer f.deinit();
+    echo = false;
+    const r = try f.open();
+    defer r.deinit();
+    while (seen.opened.items.len == 0) Raw.drive(f.loop);
+    f.loop.close(seen.opened.items[0], .graceful);
+    f.loop.flush();
+    var payload: [8]u8 = undefined;
+    while ((try r.readFrame(f.loop, &payload)).type != .close) {}
+    // The peer answers at once, but the loop is not polled until long
+    // after the drain deadline, as if the process had been stalled.
+    try r.sendFrame(f.loop, .close, "\x00\x00");
+    _ = std.os.linux.shutdown(r.fd, std.os.linux.SHUT.WR);
+    const ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 200 * std.time.ns_per_ms };
+    _ = std.os.linux.nanosleep(&ts, null);
+    const deadline = util.now() + 3 * std.time.ns_per_s;
+    while (f.lastClose() == null and util.now() < deadline) Raw.drive(f.loop);
+    try std.testing.expectEqual(@as(?iris.CloseReason, .local), f.lastClose());
+}

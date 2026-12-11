@@ -1835,6 +1835,13 @@ fn sweep(loop: *Loop) void {
             .free => continue,
         };
         const ms = std.time.ns_per_ms;
+        // Input that has arrived but not been read yet may be what a
+        // deadline waits for, e.g. after the process was stalled: judge the
+        // connection at the next pass, once `next` has read it.
+        if (c.state != .closed and !c.paused and !c.starved.linked and (c.readable or c.ready.linked)) {
+            loop.scheduleSweep(now + interval);
+            continue;
+        }
         switch (c.state) {
             .closed => continue,
             .connecting, .handshake, .preface => {
