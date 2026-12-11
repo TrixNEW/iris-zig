@@ -100,15 +100,14 @@ int main(void) {
     CHECK(iris_loop_create(NULL, NULL) == IRIS_E_INVALID_ARGUMENT);
     iris_loop_options bad = {0};
     CHECK(iris_loop_create(&bad, &loop) == IRIS_E_INVALID_ARGUMENT);
-    /* An older, shorter struct takes defaults for what it lacks; a newer,
-     * longer one is accepted only while its unknown fields are zero. */
+    /* Smaller than ABI 1 is refused; a newer, longer struct is accepted
+     * only while its unknown fields are zero. */
     struct {
         iris_loop_options known;
         uint64_t newer;
     } ext = {0};
     ext.known.struct_size = offsetof(iris_loop_options, max_events_per_poll);
-    CHECK(iris_loop_create(&ext.known, &loop) == IRIS_OK);
-    iris_loop_destroy(loop);
+    CHECK(iris_loop_create(&ext.known, &loop) == IRIS_E_INVALID_ARGUMENT);
     ext.known.struct_size = sizeof ext;
     CHECK(iris_loop_create(&ext.known, &loop) == IRIS_OK);
     iris_loop_destroy(loop);

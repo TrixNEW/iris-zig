@@ -107,6 +107,10 @@ int main(void) {
 
     iris_listener_close(loop, listener);
     iris_loop_destroy(loop);
+    /* The listener leaves its lock file behind by design. */
+    char lock[80];
+    snprintf(lock, sizeof lock, "%s.lock", path);
+    unlink(lock);
     rmdir(dir);
     return s.close_event.reason == IRIS_CLOSE_LOCAL && d.acknowledged == COUNT ? 0 : 1;
 }

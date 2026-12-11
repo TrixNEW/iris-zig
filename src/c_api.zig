@@ -43,14 +43,15 @@ fn status(err: anyerror) c_int {
     };
 }
 
-/// Copies a caller's versioned options struct, zero-filling fields newer
-/// than the caller knows. Null means all defaults. A larger struct from a
-/// newer header is accepted only if the fields this library does not know
-/// are zero, so a requested option is never silently ignored.
+/// Copies a caller's versioned options struct. Null means all defaults. A
+/// larger struct from a newer header is accepted only if the fields this
+/// library does not know are zero, so a requested option is never silently
+/// ignored. ABI 1 structs are the smallest accepted; when fields are added,
+/// this minimum stays at the ABI 1 size and missing fields read as zero.
 fn readOptions(comptime T: type, p: ?*const T) error{InvalidArgument}!T {
     var v = std.mem.zeroes(T);
     const ptr = p orelse return v;
-    if (ptr.struct_size < @sizeOf(u32)) return error.InvalidArgument;
+    if (ptr.struct_size < @sizeOf(T)) return error.InvalidArgument;
     const bytes: [*]const u8 = @ptrCast(ptr);
     if (ptr.struct_size > @sizeOf(T)) {
         for (bytes[@sizeOf(T)..ptr.struct_size]) |b| if (b != 0) return error.InvalidArgument;
@@ -59,6 +60,11 @@ fn readOptions(comptime T: type, p: ?*const T) error{InvalidArgument}!T {
     @memcpy(std.mem.asBytes(&v)[0..n], bytes[0..n]);
     v.struct_size = @sizeOf(T);
     return v;
+}
+
+fn assertSameLayout(comptime A: type, comptime B: type) void {
+    std.debug.assert(@sizeOf(A) == @sizeOf(B));
+    for (@typeInfo(A).@"struct".field_names) |name| std.debug.assert(@offsetOf(A, name) == @offsetOf(B, name));
 }
 
 fn orDefault(value: anytype, default: @TypeOf(value)) @TypeOf(value) {
@@ -225,7 +231,7 @@ export fn iris_connection_count(loop: ?*const h.iris_loop) u32 {
 export fn iris_loop_stats(loop: ?*const h.iris_loop, out: ?*h.iris_stats, size: usize) c_int {
     const l = constLoopOf(loop) orelse return h.IRIS_E_INVALID_ARGUMENT;
     const dst = out orelse return h.IRIS_E_INVALID_ARGUMENT;
-    comptime std.debug.assert(@sizeOf(h.iris_stats) == @sizeOf(iris.Stats));
+    comptime assertSameLayout(h.iris_stats, iris.Stats);
     const s = l.getStats();
     const n = @min(size, @sizeOf(h.iris_stats));
     @memcpy(@as([*]u8, @ptrCast(dst))[0..n], std.mem.asBytes(&s)[0..n]);
@@ -327,6 +333,7 @@ export fn iris_listen_fd(
     const l = loopOf(loop) orelse return h.IRIS_E_INVALID_ARGUMENT;
     const dst = out orelse return h.IRIS_E_INVALID_ARGUMENT;
     if (fd < 0) return h.IRIS_E_INVALID_ARGUMENT;
+    if (policy != null and (tls != null or flags != 0)) return h.IRIS_E_INVALID_ARGUMENT;
     return result(blk: {
         const security: iris.Security = if (policy != null)
             .{ .unix = unixPolicy(policy) catch |err| break :blk err }
@@ -353,7 +360,9 @@ export fn iris_listener_fd(loop: ?*h.iris_loop, listener: h.iris_listener) c_int
 export fn iris_listener_port(loop: ?*h.iris_loop, listener: h.iris_listener, out: ?*u16) c_int {
     const l = loopOf(loop) orelse return h.IRIS_E_INVALID_ARGUMENT;
     const dst = out orelse return h.IRIS_E_INVALID_ARGUMENT;
-    const address = l.listenerAddress(@fromBackingInt(@intCast(listener))) orelse return h.IRIS_E_INVALID_HANDLE;
+    const handle: iris.Listener = @fromBackingInt(@intCast(listener));
+    const address = l.listenerAddress(handle) orelse
+        return if (l.listenerFd(handle) == null) h.IRIS_E_INVALID_HANDLE else h.IRIS_E_INVALID_ARGUMENT;
     dst.* = address.getPort();
     return h.IRIS_OK;
 }
@@ -466,7 +475,7 @@ export fn iris_peer_info(loop: ?*h.iris_loop, conn: h.iris_conn, out: ?*h.iris_p
         .tls => |t| {
             dst.kind = h.IRIS_PEER_TLS;
             setAddress(dst, t.address);
-            comptime std.debug.assert(@sizeOf(h.iris_tls_peer) == @sizeOf(iris.tls.Peer));
+            comptime assertSameLayout(h.iris_tls_peer, iris.tls.Peer);
             @memcpy(std.mem.asBytes(&dst.tls), std.mem.asBytes(&t.identity));
         },
         .plaintext => |address| {

@@ -75,6 +75,13 @@ pub fn build(b: *std.Build) void {
     test_bin.dependOn(&b.addInstallArtifact(c_test, .{}).step);
     c_run.expectStdOutEqual("c abi ok\n");
     test_step.dependOn(&c_run.step);
+    // The header must stay valid C99 and C++.
+    for ([_][]const u8{ "header-c99", "header-cpp" }, [_][]const u8{ "tests/c/header.c", "tests/c/header.cpp" }, [_][]const u8{ "-std=c99", "-std=c++11" }) |name, source, std_flag| {
+        const m = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+        m.addCSourceFile(.{ .file = b.path(source), .flags = &.{ std_flag, "-pedantic", "-Wall", "-Wextra", "-Werror" } });
+        m.addIncludePath(b.path("include"));
+        test_step.dependOn(&b.addObject(.{ .name = name, .root_module = m }).step);
+    }
 
     const bench_module = b.createModule(.{
         .root_source_file = b.path("bench/main.zig"),

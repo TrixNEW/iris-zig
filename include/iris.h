@@ -3,15 +3,17 @@
  * Compatibility: IRIS_ABI_VERSION changes only on incompatible changes.
  * Option structs start with `struct_size`; set it to sizeof the struct you
  * compiled against, and zero every field you do not set (zero selects the
- * default). Newer libraries accept older, shorter structs. Event, peer and
- * delivery layouts are fixed for an ABI version.
+ * default). Libraries accept structs from older headers of the same ABI
+ * version, and from newer headers if every field they do not know is zero.
+ * Event, peer and delivery layouts are fixed for an ABI version.
  *
  * Threading: a loop and everything created through it belong to the thread
  * that calls into it; calls must not overlap. Only iris_wake may be called
  * concurrently, from any thread. Distinct loops are independent.
  *
- * Handles: connections and listeners are 64-bit handles, never 0, never
- * reused. Using a stale handle returns IRIS_E_INVALID_HANDLE.
+ * Handles: connections and listeners are 64-bit handles, never 0. A handle
+ * repeats only after its slot has been reused 2^32 times. Using a stale
+ * handle returns IRIS_E_INVALID_HANDLE.
  *
  * Errors: functions return IRIS_OK (0) or a negative iris_status. Invalid
  * arguments (NULL pointers, bad lengths) are rejected, never dereferenced.
@@ -88,7 +90,9 @@ int iris_loop_create(const iris_loop_options *options, iris_loop **out);
 void iris_loop_destroy(iris_loop *loop);
 /* Waits up to timeout_ms (-1 forever, 0 not at all). Then drain iris_next. */
 int iris_poll(iris_loop *loop, int32_t timeout_ms);
-/* Interrupts iris_poll. Safe from any thread while the loop exists. */
+/* Interrupts iris_poll. Safe from any thread, but only while the loop
+ * exists: the application must stop such threads (or otherwise ensure they
+ * are done calling iris_wake) before iris_loop_destroy. */
 void iris_wake(iris_loop *loop);
 /* For embedding: a descriptor readable when the loop has work, and the
  * longest wait before iris_poll is needed (-1: none). */
@@ -179,7 +183,9 @@ typedef struct iris_tls_options {
     size_t name_count;
     const uint8_t (*spki_sha256)[32];
     size_t spki_count;
-    /* Called on the loop thread for peers no other rule allowed. */
+    /* Called during the handshake for peers no other rule allowed, on the
+     * thread of the loop running it: concurrently from several threads if
+     * loops on different threads share this context. */
     bool (*authorize)(void *ctx, const iris_tls_peer *peer);
     void *authorize_ctx;
     /* Close after this many cipher blocks per direction; 0 = 2^34. */
@@ -205,7 +211,8 @@ int iris_listen_unix(iris_loop *loop, const char *path, const iris_unix_policy *
 int iris_listen_tcp(iris_loop *loop, const char *host, uint16_t port, iris_tls *tls,
                     uint32_t flags, const iris_conn_options *options, iris_listener *out);
 /* Accepts on a duplicate of an already listening socket (another loop's, or
- * one from a service manager). Unix sockets need policy, TCP needs tls. */
+ * one from a service manager). Unix sockets need policy (and tls NULL,
+ * flags 0); TCP sockets need tls, or IRIS_TCP_INSECURE_PLAINTEXT. */
 int iris_listen_fd(iris_loop *loop, int fd, const iris_unix_policy *policy, iris_tls *tls,
                    uint32_t flags, const iris_conn_options *options, iris_listener *out);
 void iris_listener_close(iris_loop *loop, iris_listener listener);
@@ -255,7 +262,8 @@ typedef struct iris_peer {
     iris_tls_peer tls;
 } iris_peer;
 
-/* Fails with IRIS_E_NOT_OPEN before the connection is opened. */
+/* Fails with IRIS_E_NOT_OPEN unless the connection is open or closing
+ * (also after it has closed). */
 int iris_peer_info(iris_loop *loop, iris_conn conn, iris_peer *out);
 
 /* ---- Events --------------------------------------------------------------- */
