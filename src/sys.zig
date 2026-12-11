@@ -56,7 +56,7 @@ pub fn socketError(fd: fd_t) E {
     var len: linux.socklen_t = @sizeOf(c_int);
     const e = linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, std.mem.asBytes(&value), &len));
     if (e != .SUCCESS) return e;
-    return @enumFromInt(@as(u16, @intCast(value)));
+    return @fromBackingInt(@intCast(@as(u16, @intCast(value))));
 }
 
 pub fn peerCred(fd: fd_t) Result(ucred) {

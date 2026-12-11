@@ -130,7 +130,7 @@ test "random fragmentation preserves every message" {
             if (rand.uintLessThan(u8, 8) == 0) {
                 var ext: [4]u8 = undefined;
                 const ext_len = rand.uintLessThan(u32, 5000);
-                frame.writeHeader(&ext, @enumFromInt(0x80 + rand.uintLessThan(u8, 0x80)), ext_len);
+                frame.writeHeader(&ext, @fromBackingInt(@intCast(0x80 + rand.uintLessThan(u8, 0x80))), ext_len);
                 try stream.appendSlice(gpa, &ext);
                 try stream.appendNTimes(gpa, 0x5A, ext_len);
             }

@@ -42,7 +42,7 @@ pub const Type = enum(u8) {
 
     /// Types 0x80 and above are extensions a receiver may skip.
     pub fn isExtension(t: Type) bool {
-        return @intFromEnum(t) >= 0x80;
+        return @backingInt(t) >= 0x80;
     }
 };
 
@@ -79,7 +79,7 @@ pub const Error = error{
 /// `header_len` bytes are available.
 pub fn parseHeader(bytes: []const u8, max_data: u32) Error!?Header {
     if (bytes.len < header_len) return null;
-    const t: Type = @enumFromInt(bytes[0]);
+    const t: Type = @fromBackingInt(@intCast(bytes[0]));
     const len = std.mem.readInt(u24, bytes[1..4], .big);
     switch (t) {
         .data => if (len > max_data) return error.FrameTooLarge,
@@ -93,7 +93,7 @@ pub fn parseHeader(bytes: []const u8, max_data: u32) Error!?Header {
 
 pub fn writeHeader(out: *[header_len]u8, t: Type, len: u32) void {
     std.debug.assert(len <= max_payload);
-    out[0] = @intFromEnum(t);
+    out[0] = @backingInt(t);
     std.mem.writeInt(u24, out[1..4], @intCast(len), .big);
 }
 
@@ -151,7 +151,7 @@ test "header round trip and validation" {
     h = .{ 0x05, 0, 0, 0 };
     try std.testing.expectError(error.UnknownFrameType, parseHeader(&h, 1));
     h = .{ 0x80, 0xff, 0xff, 0xff };
-    try std.testing.expectEqual(Header{ .type = @enumFromInt(0x80), .len = max_payload }, (try parseHeader(&h, 0)).?);
+    try std.testing.expectEqual(Header{ .type = @fromBackingInt(@intCast(0x80)), .len = max_payload }, (try parseHeader(&h, 0)).?);
 }
 
 test "preface negotiation" {

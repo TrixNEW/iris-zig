@@ -142,7 +142,7 @@ test "extension frames are skipped without buffering" {
     defer r.deinit();
     // 100 KB extension frame, larger than any message limit.
     var h: [4]u8 = undefined;
-    frame.writeHeader(&h, @enumFromInt(0x90), 100_000);
+    frame.writeHeader(&h, @fromBackingInt(@intCast(0x90)), 100_000);
     try r.write(f.loop, &h);
     const junk: [1000]u8 = @splat(0xAB);
     for (0..100) |_| try r.write(f.loop, &junk);

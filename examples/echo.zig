@@ -112,7 +112,7 @@ pub fn main() !void {
     loop.close(s.client, .graceful);
     while (s.closed == null) try s.drive(loop);
     std.debug.print("echoed {d} messages; closed: {t}; accepted {d}, transmitted {d}, acknowledged {d}, received {d}\n", .{
-        s.echoed,              s.closed.?,                s.delivery.accepted,
+        s.echoed,               s.closed.?,              s.delivery.accepted,
         s.delivery.transmitted, s.delivery.acknowledged, s.delivery.received,
     });
     if (s.closed.? != .local or s.delivery.acknowledged != count) return error.IncompleteDelivery;

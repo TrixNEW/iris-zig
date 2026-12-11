@@ -298,7 +298,7 @@ test "TLS connections close for rekeying before the AES-GCM limit" {
     var buf: [1024]u8 = undefined;
     for (1..100) |i| _ = p.loop.send(p.client, message(&buf, i)) catch break;
     try p.run(Pair.bothClosed, 5000);
-    try std.testing.expectEqual(@as(u16, @intFromEnum(iris.frame.CloseCode.rekey)), p.client_rec.closed.items[0].code);
+    try std.testing.expectEqual(@as(u16, @backingInt(iris.frame.CloseCode.rekey)), p.client_rec.closed.items[0].code);
     try std.testing.expectEqual(iris.CloseReason.peer, p.client_rec.closed.items[0].reason);
 }
 

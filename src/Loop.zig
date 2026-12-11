@@ -510,7 +510,7 @@ fn slotFor(loop: *Loop, handle: u64) ?*Slot {
 }
 
 fn conn(loop: *Loop, handle: Conn) ?*Connection {
-    const slot = loop.slotFor(@intFromEnum(handle)) orelse return null;
+    const slot = loop.slotFor(@backingInt(handle)) orelse return null;
     return switch (slot.ptr) {
         .conn => |c| c,
         else => null,
@@ -518,7 +518,7 @@ fn conn(loop: *Loop, handle: Conn) ?*Connection {
 }
 
 fn listenerState(loop: *Loop, handle: Listener) ?*ListenerState {
-    const slot = loop.slotFor(@intFromEnum(handle)) orelse return null;
+    const slot = loop.slotFor(@backingInt(handle)) orelse return null;
     return switch (slot.ptr) {
         .listener => |l| l,
         else => null,
@@ -591,7 +591,7 @@ pub fn listen(loop: *Loop, options: ListenOptions) ListenError!Listener {
     if (!loop.registerListener(l)) return error.SystemResources;
     if (options.security == .tls) _ = options.security.tls.acquire();
     bound = null;
-    return @enumFromInt(l.handle);
+    return @fromBackingInt(@intCast(l.handle));
 }
 
 fn checkTcpSecurity(security: Security, role: tls.Role) error{InvalidOptions}!void {
@@ -774,7 +774,7 @@ fn setupAccepted(loop: *Loop, l: *ListenerState, fd_: sys.fd_t, address: ?IpAddr
             return;
         }
     }
-    const c = loop.create(fd_, l.transport, l.opts, @enumFromInt(l.handle), 0) catch {
+    const c = loop.create(fd_, l.transport, l.opts, @fromBackingInt(@intCast(l.handle)), 0) catch {
         sys.close(fd_);
         loop.stats.rejected += 1;
         return;
@@ -900,7 +900,7 @@ pub fn connect(loop: *Loop, options: ConnectOptions) ConnectError!Conn {
         };
     }
     c.announced = true;
-    return @enumFromInt(c.handle);
+    return @fromBackingInt(@intCast(c.handle));
 }
 
 fn applyTcpOptions(fd_: sys.fd_t, o: ConnOptions) void {
@@ -1052,7 +1052,7 @@ fn fail(loop: *Loop, c: *Connection, reason: CloseReason) void {
     if (c.announced) {
         if (was_opened) loop.stats.closed += 1;
         loop.pushEvent(.{ .closed = .{
-            .conn = @enumFromInt(c.handle),
+            .conn = @fromBackingInt(@intCast(c.handle)),
             .user = c.user,
             .reason = reason,
             .code = c.close_code,
@@ -1092,7 +1092,7 @@ pub fn close(loop: *Loop, handle: Conn, mode: enum { graceful, abort }) void {
 fn startClose(loop: *Loop, c: *Connection, code: frame.CloseCode) void {
     std.debug.assert(c.state == .open);
     c.state = .closing;
-    c.close_code = @intFromEnum(code);
+    c.close_code = @backingInt(code);
     c.drain_deadline = loop.now + @as(i64, c.opts.drain_timeout_ms) * std.time.ns_per_ms;
     loop.scheduleSweep(c.drain_deadline);
     loop.dirty.push(c);
@@ -1417,7 +1417,7 @@ fn pump(loop: *Loop, c: *Connection) ?Event {
             }
             c.announced = true;
             loop.stats.opened += 1;
-            loop.pushEvent(.{ .opened = .{ .conn = @enumFromInt(c.handle), .listener = c.listener, .user = c.user } });
+            loop.pushEvent(.{ .opened = .{ .conn = @fromBackingInt(@intCast(c.handle)), .listener = c.listener, .user = c.user } });
             // Frames may already be buffered; they follow the opened event.
             if (!c.paused) loop.ready.push(c);
             return null;
@@ -1460,7 +1460,7 @@ fn frames(loop: *Loop, c: *Connection) ?Event {
                             c.delivery.received += 1;
                             loop.stats.messages_received += 1;
                             loop.current = .{ .conn = c, .len = total };
-                            return .{ .message = .{ .conn = @enumFromInt(c.handle), .user = c.user, .seq = c.delivery.received, .data = payload } };
+                            return .{ .message = .{ .conn = @fromBackingInt(@intCast(c.handle)), .user = c.user, .seq = c.delivery.received, .data = payload } };
                         },
                         .ping => {
                             c.pong = payload[0..frame.ping_len].*;
@@ -1636,7 +1636,7 @@ fn flushConn(loop: *Loop, c: *Connection) void {
         }
         if (c.state == .closing and !c.close_queued) {
             var v: [2]u8 = undefined;
-            std.mem.writeInt(u16, &v, if (c.peer_initiated) @intFromEnum(frame.CloseCode.normal) else c.close_code, .big);
+            std.mem.writeInt(u16, &v, if (c.peer_initiated) @backingInt(frame.CloseCode.normal) else c.close_code, .big);
             if (!loop.appendControl(c, .close, &v)) return;
             c.close_queued = true;
         }
@@ -1715,7 +1715,7 @@ fn consumeTx(loop: *Loop, c: *Connection, n: u32) void {
         if (c.tx_frame_left == 0) {
             const h = bytes[pos..][0..frame.header_len];
             c.tx_frame_left = frame.header_len + std.mem.readInt(u24, h[1..4], .big);
-            c.tx_frame_data = h[0] == @intFromEnum(frame.Type.data);
+            c.tx_frame_data = h[0] == @backingInt(frame.Type.data);
         }
         const take = @min(left, c.tx_frame_left);
         c.tx_frame_left -= take;
@@ -1747,7 +1747,7 @@ fn notifyWritable(loop: *Loop) void {
         }
         loop.blocked.remove(c);
         c.send_blocked = false;
-        loop.pushEvent(.{ .writable = .{ .conn = @enumFromInt(c.handle), .user = c.user } });
+        loop.pushEvent(.{ .writable = .{ .conn = @fromBackingInt(@intCast(c.handle)), .user = c.user } });
     }
 }
 
@@ -1816,7 +1816,7 @@ fn sweep(loop: *Loop) void {
                     const quiet = now - c.last_rx;
                     if (c.opts.idle_timeout_ms != 0 and quiet >= c.idleTimeoutNs()) {
                         budget -|= sweep_write_cost;
-                    loop.fail(c, .idle_timeout);
+                        loop.fail(c, .idle_timeout);
                         continue;
                     }
                     if (c.opts.heartbeat_ms != 0 and quiet >= @as(i64, c.opts.heartbeat_ms) * ms and !c.ping_out) {
