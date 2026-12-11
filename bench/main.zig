@@ -31,8 +31,8 @@ var dir: [:0]const u8 = undefined;
 var pki: Pki = undefined;
 
 fn now() u64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
     return @intCast(@as(i64, ts.sec) * ns_per_s + ts.nsec);
 }
 
@@ -45,7 +45,12 @@ fn threadCpuNs(tid: i32) u64 {
 }
 
 /// Resets the peak RSS so each scenario reports its own.
+extern "c" fn malloc_trim(pad: usize) c_int;
+
+/// Starts a new peak-RSS measurement. Memory freed by earlier scenarios is
+/// returned to the kernel first (glibc keeps it otherwise).
 fn resetPeakRss() void {
+    if (comptime builtin.target.abi.isGnu()) _ = malloc_trim(0);
     const fd = linux.open("/proc/self/clear_refs", .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
     if (linux.errno(fd) != .SUCCESS) return;
     _ = linux.write(@intCast(fd), "5", 1);
@@ -371,7 +376,7 @@ fn irisLatency(t: Transport, size: usize, n: u32, rate: u64) !void {
                 },
                 else => return err,
             };
-            if (t_now - due > ns_per_ms) late += 1;
+            if (due >= t0 + warmup_ns and t_now - due > ns_per_ms) late += 1;
             i += 1;
             due = t0 + i * ns_per_s / rate;
         }
