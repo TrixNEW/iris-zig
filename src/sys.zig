@@ -132,9 +132,12 @@ pub fn shutdown(fd: fd_t, how: i32) void {
     _ = linux.shutdown(fd, how);
 }
 
+/// Monotonic nanoseconds. Through libc, which is always linked and finds
+/// the vDSO; `linux.clock_gettime` cannot when libc started the process
+/// and falls back to a system call.
 pub fn now() i64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
     return @as(i64, ts.sec) * std.time.ns_per_s + ts.nsec;
 }
 
