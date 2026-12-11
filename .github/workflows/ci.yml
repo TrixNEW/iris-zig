@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        optimize: [Debug, ReleaseSafe, ReleaseFast]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - run: zig build test -Doptimize=${{ matrix.optimize }} --summary all
+      - run: zig build examples -Doptimize=${{ matrix.optimize }}
+
+  tsan:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - run: zig build test -Dsanitize-thread=true --summary all
+
+  valgrind:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - run: sudo apt-get update && sudo apt-get install -y valgrind
+      # Valgrind does not decode SHA-NI.
+      - run: zig build test-bin -Dcpu=x86_64_v2 -p "$RUNNER_TEMP/vg"
+      - run: valgrind --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite,indirect "$RUNNER_TEMP/vg/bin/iris-integration"
+      - run: valgrind --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite,indirect "$RUNNER_TEMP/vg/bin/c-abi-test"
+
+  interop:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - run: zig build interop
+
+  cross:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-linux-gnu, aarch64-linux-musl, x86_64-linux-musl]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      # Build only: libraries and test binaries; they cannot run on this host.
+      - run: zig build install test-bin -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe
