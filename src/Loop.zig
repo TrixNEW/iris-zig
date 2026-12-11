@@ -1440,6 +1440,11 @@ fn frames(loop: *Loop, c: *Connection) ?Event {
                 return null;
             };
             if (parsed) |h| {
+                // CLOSE is the last frame a peer may send.
+                if (c.peer_closed) {
+                    loop.fail(c, .protocol_error);
+                    return null;
+                }
                 const total = frame.header_len + h.len;
                 if (h.type.isExtension()) {
                     c.rx.consume(frame.header_len);
@@ -1471,10 +1476,6 @@ fn frames(loop: *Loop, c: *Connection) ?Event {
                             c.delivery.acknowledged = n;
                         },
                         .close => {
-                            if (c.peer_closed) {
-                                loop.fail(c, .protocol_error);
-                                return null;
-                            }
                             c.peer_closed = true;
                             const code = std.mem.readInt(u16, payload[0..2], .big);
                             if (c.state == .open) {

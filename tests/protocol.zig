@@ -161,6 +161,9 @@ test "malformed input closes the connection" {
         .{ .bytes = "\x00\x00\x01\x00", .reason = .message_too_large }, // over max_message
         .{ .bytes = "\x03\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x05", .reason = .protocol_error }, // ack beyond sent
         .{ .bytes = "\x00\x00\x00\x09abc", .reason = .peer_eof }, // truncated by EOF
+        .{ .bytes = "\x04\x00\x00\x02\x00\x00\x00\x00\x00\x01x", .reason = .protocol_error }, // data after close
+        .{ .bytes = "\x04\x00\x00\x02\x00\x00\x90\x00\x00\x00", .reason = .protocol_error }, // extension after close
+        .{ .bytes = "\x04\x00\x00\x02\x00\x00\x04\x00\x00\x02\x00\x00", .reason = .protocol_error }, // second close
     };
     for (cases) |case| {
         const f = try Fixture.init(.{}, .{ .max_message = 255 });
