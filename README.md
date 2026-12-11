@@ -100,9 +100,9 @@ What the repository runs, and what was run while developing it:
   multi-loop listeners), C ABI test; passing in Debug, ReleaseSafe,
   ReleaseFast and with ThreadSanitizer.
 - Fuzz targets for the frame parser and a hostile peer driving a real loop
-  (checking resource invariants); run for about 3 million and 0.5 million
-  iterations respectively on the current code (the hostile peer for 1.2
-  million more on an earlier revision) without findings.
+  (checking resource invariants), without findings: the frame parser for
+  about 3 million iterations, the hostile peer for 0.3 million on the
+  final code and 1.7 million more on earlier revisions.
 - Valgrind memcheck on the integration and C ABI tests: no errors, no
   leaks.
 - Interop against an independent Python implementation of the protocol
@@ -111,15 +111,19 @@ What the repository runs, and what was run while developing it:
 - Cross-builds for aarch64-linux-gnu, aarch64-linux-musl and
   x86_64-linux-musl.
 - Adversarial review of the protocol, memory, concurrency, security,
-  backpressure, C ABI and build; the defects found were fixed with
+  backpressure, C ABI and build; the defects found were fixed, most with
   regression tests, and the remaining known gaps are listed below and in
   [docs/security.md](docs/security.md).
+- A soak run (`iris-bench --soak <seconds>`): steady mixed-size traffic
+  over 100 Unix and 100 TLS connections with ten connections replaced per
+  second, checking that memory and descriptors stay flat and that every
+  accepted message arrives; see [docs/benchmarks.md](docs/benchmarks.md#soak).
 - Benchmarks as described in [docs/benchmarks.md](docs/benchmarks.md).
 
 CI (`.github/workflows/ci.yml`) is set up to run the tests in all three
 modes, with ThreadSanitizer and under Valgrind, the interop tests, the
-examples, and the cross-builds. It has not run yet: the repository has
-not been pushed.
+examples, and the cross-builds. It has not run on this work yet: these
+commits have not been pushed.
 
 ## Limitations
 
@@ -136,6 +140,9 @@ not been pushed.
 - `send` copies the message; there is no zero-copy send.
 - Deadlines are checked by a periodic sweep and can fire up to one sweep
   interval (100 ms by default) late.
+- A paused connection is exempt from the idle timeout, so if its peer dies
+  silently while it is paused, that is noticed only after it is resumed
+  (or by TCP keepalive on TCP).
 - Unix listeners leave a small `<name>.lock` file behind by design.
 - Delivery guarantees hold within one connection. Across reconnects,
   messages above `acknowledged` have an unknown fate; applications needing

@@ -133,6 +133,8 @@ Each connection has a send queue with a high and a low watermark
   low watermark. A sender that respects this never buffers more than the
   high watermark plus one message per connection. At most one `writable`
   event per connection is pending at a time.
+- Send buffers at least double when they must grow, so allocated memory
+  can be up to about twice the queued bytes.
 - `max_send_queue_bytes` bounds send queues across the loop; when it is
   reached every `send` is refused, and connections refused for that reason
   get `writable` once the loop-wide total has drained to half.
@@ -163,7 +165,10 @@ connections hold no buffers.
 
 Deadlines are checked every `sweep_interval_ms` (100 ms), so they fire up
 to one interval late (more if a sweep pass is spread over several polls
-with very many connections).
+with very many connections). A connection with input that has arrived but
+not yet been read is judged at the next pass instead, so a stall of the
+process (or of the application between `next` calls) does not turn input
+that is already waiting, such as the peer's CLOSE, into a timeout.
 
 ## Observability
 

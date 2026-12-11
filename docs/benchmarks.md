@@ -166,8 +166,8 @@ warmup second for them.
 ## Reading the results
 
 - **Throughput.** On one connection Iris reaches 14–15 million 16-byte
-  messages per second over Unix sockets and plaintext TCP, up to 4.4 GiB/s
-  (1 KiB messages over Unix) and about 3.7 GiB/s for 1 MiB messages,
+  messages per second over Unix sockets and plaintext TCP, up to 4.3 GiB/s
+  (1 KiB messages over Unix) and 3.6–3.7 GiB/s for 1 MiB messages,
   limited by the single sending thread (100% CPU in every Iris row). The
   raw baselines, which write pre-built 256 KiB batches and do no
   per-message work, are 1.5–4 times faster for messages up to 256 bytes;
@@ -186,12 +186,17 @@ warmup second for them.
   this environment (raw_unix 16 B at 10,000 msg/s: p99 16 ms), so the tails
   here mostly measure host contention. A blocking raw TCP sender cannot
   sustain 100,000 16-byte messages per second here (one `write` each).
-- **Many connections.** With round-robin sends over 1,000–10,000
+- **Many connections.** With round-robin sends over 100–10,000
   connections each message is a separate write. Unix sustains 50,000
-  msg/s over 1,000 connections at p99 62 µs. Plaintext TCP and TLS over
-  10,000 connections cannot sustain 50,000 msg/s from one sending thread
-  on this machine (nearly every send is late), which is a sender-side
-  limit, not queueing inside Iris.
+  msg/s over 100 and 1,000 connections with no late sends and p99 62–69
+  µs. Plaintext TCP and TLS over 10,000 connections cannot sustain 50,000
+  msg/s from one sending thread on this machine (nearly every send is
+  late), which is a sender-side limit, not queueing inside Iris. Some rows
+  are clearly contaminated: Unix over 100 connections at 10,000 msg/s had
+  11,291 of 30,000 sends late (p50 454 µs) while the same setup at 50,000
+  msg/s had none, which points to the sending thread being descheduled.
+  Use the late-send fraction to judge a row: with many late sends the
+  latency shows the sender's backlog, not Iris.
 - **Memory.** Unix and TCP connections cost about 2 KiB each at low rates
   (10,000 connections at 10,000 msg/s: 19–25 MiB peak for both
   endpoints). TLS connections hold
@@ -224,6 +229,38 @@ not untraced per-message costs. The raw baselines do one `write` and
 about one `read` per message by construction. Iris reads the clock
 through the vDSO, so `clock_gettime` does not appear.
 
+## Soak
+
+`iris-bench --soak <seconds>` (build with `-Doptimize=ReleaseSafe` to keep
+safety checks on) runs 100 Unix and 100 TLS connections, each transport at
+5,000 msg/s round-robin with sizes cycling through 16 B, 200 B, 1,500 B and
+16 KiB, and gracefully closes and replaces one connection per transport
+every 100 ms. Every 10 s it samples RSS, open descriptors and the client
+loops' buffered bytes. It fails if any close is not the graceful one it
+started, if a closed connection's peer did not acknowledge everything it
+accepted, if the servers did not receive exactly the accepted total, or if
+RSS (last third of samples against the first) or descriptors grow.
+
+Two 45-minute runs on the machine above (2026-12-11):
+
+- **First run: failed.** At about 30 minutes one connection on each
+  transport closed with `drain_timeout` at the same moment, with 478 of
+  500 messages acknowledged. Received-message counts show a gap of a few
+  seconds and the sender's refused sends show the catch-up burst after it,
+  consistent with the whole process being stalled (the host was busy). It
+  exposed a real flaw: after a stall, deadlines were judged before input
+  that had already arrived (here the peer's CLOSE) was read. That is fixed,
+  with a test that reproduces it. No message was lost or duplicated in
+  that run either (accepted equals received on both transports).
+- **Second run, after the fix: passed.** 26,992,447 messages (Unix
+  13,499,975, TLS 13,492,472; all accepted messages received), 27,000
+  connection replacements per transport, no unexpected closes on either
+  side. RSS stayed between 15.7 and 17.9 MiB (first third 17,358 KiB, last
+  third 17,332 KiB), descriptors at 417 throughout. Sends refused while a
+  replacement connection was still opening: 22 (Unix) and 7,525 (TLS); they
+  were never accepted and are not counted as sent. Whether this run had a
+  stall like the first is unknown.
+
 ## Not measured
 
 - **rtc-zig and NetherNet** (the WebRTC transports Iris replaces) are not
@@ -233,5 +270,4 @@ through the vDSO, so `clock_gettime` does not appear.
   the obvious next step.
 - Separate machines, real NICs, or more than one loop per process (each
   loop is single-threaded; multi-core scaling comes from more loops).
-- Long soak runs at the scale above; the test suite's churn test is the
-  longest-running check of memory returning to baseline.
+- Soak runs longer than 45 minutes, or at the 10,000-connection scale.

@@ -93,7 +93,9 @@ keeps unauthenticated handshakes (and their CPU cost) away.
   TLS record buffers on top (about 33 KiB of input plus output buffers per
   connection; roughly 37–39 KiB per connection per side was measured at 10k
   connections). The loop-wide `max_send_queue_bytes` and
-  `max_receive_buffer_bytes` budgets cap the totals.
+  `max_receive_buffer_bytes` budgets cap the totals; send buffers grow
+  geometrically, so allocated send memory can reach about twice the
+  queued bytes (plan for 2 × `max_send_queue_bytes`).
 - CPU: a loop uses one core. Run one loop per worker thread (see
   [architecture.md](architecture.md#multi-core)).
 

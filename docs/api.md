@@ -14,11 +14,11 @@ const iris = @import("iris");
 const loop = try iris.Loop.init(gpa, .{});
 defer loop.deinit();
 
-const server = try loop.listen(.{
+_ = try loop.listen(.{
     .endpoint = .{ .unix = "/run/svc/iris.sock" },
     .security = .{ .unix = .{ .uids = &.{1000} } },
 });
-const conn = try loop.connect(.{
+_ = try loop.connect(.{ // the Conn also arrives with its events
     .endpoint = .{ .unix = "/run/other/iris.sock" },
     .security = .{ .unix = .{} }, // the socket owner must be this user
     .user = 7,
