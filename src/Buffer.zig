@@ -47,6 +47,13 @@ pub fn reserve(b: *Buffer, pool: *Pool, n: u32) error{OutOfMemory}!void {
     b.head = 0;
 }
 
+/// Like `reserve`, but at least doubles the queue when it must grow, so a
+/// stream of small appends copies each byte a bounded number of times.
+pub fn reserveGrowing(b: *Buffer, pool: *Pool, n: u32) error{OutOfMemory}!void {
+    if (b.mem.len - b.tail >= n) return;
+    return b.reserve(pool, @max(n, b.len()));
+}
+
 pub fn append(b: *Buffer, pool: *Pool, bytes: []const u8) error{OutOfMemory}!void {
     try b.reserve(pool, @intCast(bytes.len));
     @memcpy(b.mem[b.tail..][0..bytes.len], bytes);

@@ -253,7 +253,10 @@ test "unauthorized unix peers never reach the application" {
     const loop = try iris.Loop.init(gpa, .{});
     defer loop.deinit();
     const other = std.os.linux.geteuid() +% 1;
-    _ = try loop.listen(.{ .endpoint = .{ .unix = path }, .security = .{ .unix = .{ .uids = &.{other} } } });
+    // The listener keeps its own copy of the policy.
+    var uids = [_]u32{other};
+    _ = try loop.listen(.{ .endpoint = .{ .unix = path }, .security = .{ .unix = .{ .uids = &uids } } });
+    uids[0] = std.os.linux.geteuid();
     seen = .{};
     defer seen.deinit();
     Raw.on_event = onEvent;
@@ -271,4 +274,64 @@ test "unauthorized unix peers never reach the application" {
         .endpoint = .{ .unix = dir.join(&buf, "open.sock") },
         .security = .{ .unix = .{ .uids = &.{other} } },
     }));
+}
+
+test "repeated refused sends queue one writable event and leave room for closed" {
+    const f = try Fixture.init(.{}, .{ .send_high_watermark = 64, .send_low_watermark = 0 });
+    defer f.deinit();
+    echo = false;
+    const r = try f.open();
+    defer r.deinit();
+    while (seen.opened.items.len == 0) Raw.drive(f.loop);
+    const conn = seen.opened.items[0];
+    // The peer reads nothing, but the kernel takes each message, so every
+    // flush drains the queue and would announce writability again.
+    const msg: [64]u8 = @splat(1);
+    for (0..1000) |_| {
+        _ = f.loop.send(conn, &msg) catch {};
+        try std.testing.expectError(error.WouldBlock, f.loop.send(conn, &msg));
+        f.loop.flush();
+    }
+    f.loop.close(conn, .abort);
+    while (seen.closed.items.len == 0) Raw.drive(f.loop);
+    try std.testing.expectEqual(@as(usize, 1), seen.writable);
+}
+
+test "a stream of extension frames cannot monopolize next" {
+    const f = try Fixture.init(.{ .max_events_per_poll = 1 }, .{});
+    defer f.deinit();
+    echo = false;
+    const r = try f.open();
+    defer r.deinit();
+    while (seen.opened.items.len == 0) Raw.drive(f.loop);
+    const flood: [128 << 10]u8 = @bitCast(@as([32 << 10][4]u8, @splat(.{ 0x80, 0, 0, 0 })));
+    try r.write(f.loop, &flood);
+    const before = f.loop.getStats().bytes_received;
+    f.loop.poll(0);
+    while (f.loop.next()) |ev| try seen.record(ev);
+    // One bounded step reads one buffer's worth, not the whole stream.
+    try std.testing.expect(f.loop.getStats().bytes_received - before < flood.len / 2);
+    try r.sendFrame(f.loop, .data, "after");
+    const deadline = util.now() + 3 * std.time.ns_per_s;
+    while (seen.messages.items.len == 0 and util.now() < deadline) Raw.drive(f.loop);
+    try std.testing.expectEqualStrings("after", seen.messages.items[0].data);
+}
+
+test "paused connections do not idle out, and queued sends need a poll now" {
+    const f = try Fixture.init(.{ .sweep_interval_ms = 10 }, .{ .idle_timeout_ms = 100, .heartbeat_ms = 0 });
+    defer f.deinit();
+    echo = false;
+    const r = try f.open();
+    defer r.deinit();
+    while (seen.opened.items.len == 0) Raw.drive(f.loop);
+    const conn = seen.opened.items[0];
+    f.loop.setPaused(conn, true);
+    const until = util.now() + 300 * std.time.ns_per_ms;
+    while (util.now() < until) Raw.drive(f.loop);
+    try std.testing.expectEqual(@as(usize, 0), seen.closed.items.len);
+    f.loop.setPaused(conn, false);
+
+    // An embedding loop learns from timeoutMs that a send is waiting.
+    _ = try f.loop.send(conn, "x");
+    try std.testing.expectEqual(@as(i32, 0), f.loop.timeoutMs());
 }

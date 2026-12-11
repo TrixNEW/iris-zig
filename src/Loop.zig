@@ -19,7 +19,6 @@ const Buffer = @import("Buffer.zig");
 const IpAddress = std.Io.net.IpAddress;
 
 const Loop = @This();
-const log = std.log.scoped(.iris);
 
 /// A connection handle. Stale handles are detected, never reused.
 pub const Conn = enum(u64) { _ };
@@ -58,7 +57,8 @@ pub const Options = struct {
 pub const ConnOptions = struct {
     /// Largest message accepted from the peer, at most `frame.max_payload`.
     max_message: u32 = 1 << 20,
-    /// Sends are refused once this many bytes are queued...
+    /// Sends are refused once this many bytes are queued (at most
+    /// `max_send_watermark`)...
     send_high_watermark: u32 = 256 << 10,
     /// ...and a `writable` event follows once the queue drains to this.
     send_low_watermark: u32 = 64 << 10,
@@ -83,9 +83,18 @@ pub const ConnOptions = struct {
     send_buffer_bytes: u32 = 0,
     receive_buffer_bytes: u32 = 0,
 
+    pub const max_send_watermark = 1 << 30;
+
     fn validate(o: ConnOptions) error{InvalidOptions}!void {
         if (o.max_message == 0 or o.max_message > frame.max_payload) return error.InvalidOptions;
-        if (o.send_high_watermark == 0 or o.send_low_watermark > o.send_high_watermark) return error.InvalidOptions;
+        // The send queue plus one largest frame must fit in a u32.
+        if (o.send_high_watermark == 0 or o.send_high_watermark > max_send_watermark or o.send_low_watermark > o.send_high_watermark)
+            return error.InvalidOptions;
+        // Socket options take a C int.
+        const int_max = std.math.maxInt(c_int);
+        for ([_]u32{ o.tcp_keepalive_idle_s, o.tcp_keepalive_interval_s, o.tcp_keepalive_count, o.send_buffer_bytes, o.receive_buffer_bytes }) |v| {
+            if (v > int_max) return error.InvalidOptions;
+        }
         if (o.handshake_timeout_ms == 0 or o.frame_timeout_ms == 0 or o.write_timeout_ms == 0 or o.drain_timeout_ms == 0)
             return error.InvalidOptions;
     }
@@ -297,7 +306,10 @@ const Connection = struct {
     paused: bool = false,
     /// The application has seen this connection (client, or opened).
     announced: bool = false,
-    send_blocked: bool = false,
+    /// The last refused send hit the loop-wide queue budget.
+    blocked_by_loop: bool = false,
+    /// A `writable` event is queued and not yet returned by `next`.
+    writable_queued: bool = false,
     ping_out: bool = false,
     pong: ?[frame.ping_len]u8 = null,
     close_queued: bool = false,
@@ -340,6 +352,8 @@ const ListenerState = struct {
     security: Security,
     opts: ConnOptions,
     bound: ?unix.Bound,
+    /// Owned copy of a Unix policy's UIDs followed by its GIDs.
+    policy_ids: []u32 = &.{},
     registered: bool = false,
     retry_at: i64 = 0,
 };
@@ -351,6 +365,8 @@ const Slot = struct {
 
 const max_wait_events = 256;
 const messages_per_turn = 16;
+/// Frames without events and reads one `next` step may process.
+const frame_work_per_turn = 64;
 /// Unacknowledged deliveries that trigger an ACK at the next flush; fewer
 /// are acknowledged at the next sweep or close.
 const ack_batch = 32;
@@ -462,7 +478,8 @@ pub fn pollFd(loop: *const Loop) sys.fd_t {
 
 /// Milliseconds until the loop needs `poll` for deadlines, or -1 for none.
 pub fn timeoutMs(loop: *const Loop) i32 {
-    if (loop.ready.head != null or loop.deferred.head != null or loop.event_head < loop.events.items.len or loop.sweep_cursor != null) return 0;
+    if (loop.ready.head != null or loop.deferred.head != null or loop.dirty.head != null or
+        loop.event_head < loop.events.items.len or loop.sweep_cursor != null) return 0;
     if (loop.next_sweep == std.math.maxInt(i64)) return -1;
     const ns = @max(0, loop.next_sweep - sys.now());
     return @intCast(@min(std.math.maxInt(i32), @divFloor(ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
@@ -586,6 +603,16 @@ pub fn listen(loop: *Loop, options: ListenOptions) ListenError!Listener {
         .opts = options.conn,
         .bound = bound,
     };
+    // The policy is consulted on every accept, long after the caller's
+    // slices may be gone.
+    if (options.security == .unix) {
+        const p = options.security.unix;
+        l.policy_ids = try loop.gpa.alloc(u32, p.uids.len + p.gids.len);
+        @memcpy(l.policy_ids[0..p.uids.len], p.uids);
+        @memcpy(l.policy_ids[p.uids.len..], p.gids);
+        l.security = .{ .unix = .{ .uids = l.policy_ids[0..p.uids.len], .gids = l.policy_ids[p.uids.len..] } };
+    }
+    errdefer loop.gpa.free(l.policy_ids);
     l.handle = try loop.insert(.{ .listener = l });
     errdefer loop.release(l.handle);
     if (!loop.registerListener(l)) return error.SystemResources;
@@ -696,6 +723,7 @@ fn destroyListener(loop: *Loop, l: *ListenerState) void {
     loop.unregisterListener(l);
     if (l.bound) |*b| b.deinit() else sys.close(l.fd);
     if (l.security == .tls) l.security.tls.release();
+    loop.gpa.free(l.policy_ids);
     loop.release(l.handle);
     loop.gpa.destroy(l);
 }
@@ -770,7 +798,6 @@ fn setupAccepted(loop: *Loop, l: *ListenerState, fd_: sys.fd_t, address: ?IpAddr
         if (!l.security.unix.allows(cred)) {
             sys.close(fd_);
             loop.stats.auth_failures += 1;
-            log.debug("refused unix peer uid={d} gid={d}", .{ cred.uid, cred.gid });
             return;
         }
     }
@@ -930,10 +957,10 @@ fn create(loop: *Loop, fd_: sys.fd_t, transport: Transport, opts: ConnOptions, l
         .last_rx = loop.now,
         .last_tx = loop.now,
     };
-    // Room for this connection's opened and closed events, so queueing
-    // them never fails.
+    // Room for this connection's opened, writable and closed events (at
+    // most one of each is queued at a time), so queueing never fails.
     loop.compactEvents();
-    try loop.events.ensureTotalCapacity(loop.gpa, 2 * (@as(usize, loop.connections) + 1) + 64);
+    try loop.events.ensureTotalCapacity(loop.gpa, 3 * (@as(usize, loop.connections) + 1) + 64);
     c.handle = try loop.insert(.{ .conn = c });
     loop.connections += 1;
     loop.scheduleSweep(loop.now + @as(i64, loop.options.sweep_interval_ms) * std.time.ns_per_ms);
@@ -991,7 +1018,8 @@ fn destroy(loop: *Loop, c: *Connection) void {
     }
     loop.stats.send_queue_bytes -= c.tx.len();
     c.tx.free(&loop.pool);
-    loop.rx_bytes -= c.rx.mem.len;
+    const rx_size = c.rx.mem.len;
+    loop.rx_bytes -= rx_size;
     c.rx.free(&loop.pool);
     loop.ready.remove(c);
     loop.dirty.remove(c);
@@ -1007,6 +1035,7 @@ fn destroy(loop: *Loop, c: *Connection) void {
     loop.release(c.handle);
     loop.connections -= 1;
     loop.gpa.destroy(c);
+    if (rx_size != 0) loop.wakeStarved();
     if (loop.listeners_paused) loop.resumeListeners();
 }
 
@@ -1063,8 +1092,7 @@ fn fail(loop: *Loop, c: *Connection, reason: CloseReason) void {
     }
 }
 
-/// Queues an opened or closed event in the capacity `create` reserved, or
-/// a writable event after `notifyWritable` checked for room.
+/// Queues an event in the capacity `create` reserved.
 fn pushEvent(loop: *Loop, ev: Event) void {
     if (loop.events.items.len == loop.events.capacity) loop.compactEvents();
     loop.events.appendAssumeCapacity(ev);
@@ -1127,12 +1155,12 @@ pub fn send(loop: *Loop, handle: Conn, data: []const u8) SendError!u64 {
     // messages larger than the watermark still make progress.
     if (c.tx.len() >= c.opts.send_high_watermark or loop.stats.send_queue_bytes >= loop.options.max_send_queue_bytes) {
         loop.stats.send_would_block += 1;
-        c.send_blocked = true;
+        c.blocked_by_loop = loop.stats.send_queue_bytes >= loop.options.max_send_queue_bytes;
         loop.blocked.push(c);
         return error.WouldBlock;
     }
     const total: u32 = frame.header_len + @as(u32, @intCast(data.len));
-    try c.tx.reserve(&loop.pool, total);
+    try c.tx.reserveGrowing(&loop.pool, total);
     frame.writeHeader(c.tx.spare()[0..frame.header_len], .data, @intCast(data.len));
     @memcpy(c.tx.spare()[frame.header_len..][0..data.len], data);
     c.tx.tail += total;
@@ -1152,10 +1180,13 @@ pub fn flush(loop: *Loop) void {
 /// transport flow control once buffers fill.
 pub fn setPaused(loop: *Loop, handle: Conn, paused: bool) void {
     const c = loop.conn(handle) orelse return;
+    if (c.paused == paused) return;
     c.paused = paused;
     if (paused) {
         loop.ready.remove(c);
     } else if (c.state != .closed) {
+        // Input waited unread; the idle clock restarts from here.
+        c.last_rx = loop.now;
         loop.ready.push(c);
     }
 }
@@ -1288,9 +1319,12 @@ fn releaseRx(loop: *Loop, c: *Connection) void {
     if (size == 0) return;
     loop.rx_bytes -= size;
     c.rx.release(&loop.pool);
-    if (size > loop.pool.chunk) {
-        while (loop.starved.pop()) |s| loop.ready.push(s);
-    }
+    loop.wakeStarved();
+}
+
+/// Lets connections waiting for receive memory try again.
+fn wakeStarved(loop: *Loop) void {
+    while (loop.starved.pop()) |s| loop.ready.push(s);
 }
 
 /// Returns the next event, or null when there is nothing more until the
@@ -1305,7 +1339,13 @@ pub fn next(loop: *Loop) ?Event {
                 loop.events.clearRetainingCapacity();
                 loop.event_head = 0;
             }
-            if (ev == .closed) loop.retiring = loop.conn(ev.closed.conn);
+            switch (ev) {
+                .closed => |e| loop.retiring = loop.conn(e.conn),
+                .writable => |e| if (loop.conn(e.conn)) |c| {
+                    c.writable_queued = false;
+                },
+                else => {},
+            }
             return ev;
         }
         if (loop.budget == 0) {
@@ -1426,13 +1466,21 @@ fn pump(loop: *Loop, c: *Connection) ?Event {
     };
 }
 
-/// Parses buffered frames, reading more as needed.
+/// Parses buffered frames, reading more as needed. Frames that produce no
+/// event (control and extension frames) and reads are bounded per call, so
+/// a peer streaming them cannot keep `next` from returning.
 fn frames(loop: *Loop, c: *Connection) ?Event {
-    while (true) {
+    var work: u32 = 0;
+    while (true) : (work += 1) {
+        if (work == frame_work_per_turn) {
+            loop.ready.push(c);
+            return null;
+        }
         if (c.rx_skip > 0) {
             const drop = @min(c.rx_skip, c.rx.len());
             c.rx.consume(drop);
             c.rx_skip -= drop;
+            if (c.rx_skip == 0) c.partial_since = 0;
         }
         if (c.rx_skip == 0) {
             const parsed = frame.parseHeader(c.rx.data(), c.opts.max_message) catch |err| {
@@ -1731,7 +1779,8 @@ fn consumeTx(loop: *Loop, c: *Connection, n: u32) void {
 
 fn notifyWritable(loop: *Loop) void {
     if (loop.blocked.head == null) return;
-    if (loop.stats.send_queue_bytes > loop.options.max_send_queue_bytes / 2) return;
+    const total = loop.stats.send_queue_bytes;
+    const max = loop.options.max_send_queue_bytes;
     var it = loop.blocked.head;
     while (it) |c| {
         it = c.blocked.next;
@@ -1740,13 +1789,12 @@ fn notifyWritable(loop: *Loop) void {
             continue;
         }
         if (c.tx.len() > c.opts.send_low_watermark) continue;
-        if (loop.events.items.len == loop.events.capacity) {
-            loop.compactEvents();
-            // Full of unconsumed events; try again after the next poll.
-            if (loop.events.items.len == loop.events.capacity) return;
-        }
+        // Sends refused by the loop-wide budget wait for it to drain to
+        // half, so they do not flap at the limit.
+        if (if (c.blocked_by_loop) total > max / 2 else total >= max) continue;
         loop.blocked.remove(c);
-        c.send_blocked = false;
+        if (c.writable_queued) continue;
+        c.writable_queued = true;
         loop.pushEvent(.{ .writable = .{ .conn = @fromBackingInt(@intCast(c.handle)), .user = c.user } });
     }
 }
@@ -1814,7 +1862,9 @@ fn sweep(loop: *Loop) void {
                 }
                 if (c.state == .open) {
                     const quiet = now - c.last_rx;
-                    if (c.opts.idle_timeout_ms != 0 and quiet >= c.idleTimeoutNs()) {
+                    // A paused connection is not read, so silence says
+                    // nothing about the peer.
+                    if (c.opts.idle_timeout_ms != 0 and !c.paused and quiet >= c.idleTimeoutNs()) {
                         budget -|= sweep_write_cost;
                         loop.fail(c, .idle_timeout);
                         continue;
