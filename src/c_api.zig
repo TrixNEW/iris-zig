@@ -136,8 +136,6 @@ fn result(r: anyerror!void) c_int {
     return h.IRIS_OK;
 }
 
-// ---------------------------------------------------------------------------
-
 export fn iris_abi_version() u32 {
     return h.IRIS_ABI_VERSION;
 }

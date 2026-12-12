@@ -572,9 +572,6 @@ pub fn getStats(loop: *const Loop) Stats {
     return s;
 }
 
-// ---------------------------------------------------------------------------
-// Handles
-
 fn insert(loop: *Loop, ptr: @FieldType(Slot, "ptr")) Allocator.Error!u64 {
     if (loop.free_slots.pop()) |index| {
         const slot = &loop.slots.items[index];
@@ -620,9 +617,6 @@ fn listenerState(loop: *Loop, handle: Listener) ?*ListenerState {
         else => null,
     };
 }
-
-// ---------------------------------------------------------------------------
-// Listeners
 
 pub const ListenError = error{
     InvalidOptions,
@@ -917,9 +911,6 @@ fn setupAccepted(loop: *Loop, l: *ListenerState, fd_: sys.fd_t, address: ?IpAddr
         loop.stats.rejected += 1;
     };
 }
-
-// ---------------------------------------------------------------------------
-// Connections
 
 pub const ConnectError = error{
     InvalidOptions,
@@ -1422,9 +1413,6 @@ pub fn connectionCount(loop: *const Loop) u32 {
     return loop.connections;
 }
 
-// ---------------------------------------------------------------------------
-// Polling
-
 /// Waits up to `timeout_ms` (-1: no limit, 0: do not block) for I/O,
 /// deadlines or `wake`, after writing queued sends. Then call `next` until
 /// it returns null.
@@ -1906,9 +1894,6 @@ fn finishClose(loop: *Loop, c: *Connection) void {
     loop.fail(c, if (c.peer_initiated) .peer else .local);
 }
 
-// ---------------------------------------------------------------------------
-// Writing
-
 fn flushDirty(loop: *Loop) void {
     while (loop.dirty.pop()) |c| loop.flushConn(c);
     loop.notifyWritable();
@@ -2073,9 +2058,6 @@ fn notifyWritable(loop: *Loop) void {
         loop.pushEvent(.{ .writable = .{ .conn = @fromBackingInt(@intCast(c.handle)), .user = c.user } });
     }
 }
-
-// ---------------------------------------------------------------------------
-// Deadlines
 
 fn scheduleSweep(loop: *Loop, at: i64) void {
     const interval = @as(i64, loop.options.sweep_interval_ms) * std.time.ns_per_ms;

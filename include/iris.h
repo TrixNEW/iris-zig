@@ -67,8 +67,6 @@ typedef enum iris_status {
 const char *iris_status_string(int status);
 uint32_t iris_abi_version(void);
 
-/* ---- Loop ---------------------------------------------------------------- */
-
 typedef struct iris_loop_options {
     uint32_t struct_size;
     uint32_t max_connections;
@@ -116,8 +114,6 @@ typedef struct iris_stats {
 /* Copies min(size, sizeof(iris_stats)) bytes of statistics. */
 int iris_loop_stats(const iris_loop *loop, iris_stats *out, size_t size);
 
-/* ---- Per-connection options ---------------------------------------------- */
-
 typedef struct iris_conn_options {
     uint32_t struct_size;
     uint32_t max_message;
@@ -159,8 +155,6 @@ typedef struct iris_unix_bind {
     uint32_t backlog;
 } iris_unix_bind;
 
-/* ---- TLS ------------------------------------------------------------------ */
-
 typedef enum iris_tls_role { IRIS_TLS_SERVER = 0, IRIS_TLS_CLIENT = 1 } iris_tls_role;
 
 typedef struct iris_tls_peer {
@@ -198,8 +192,6 @@ typedef struct iris_tls_options {
 int iris_tls_create(const iris_tls_options *options, iris_tls **out);
 /* Drops the caller's reference; listeners and connections keep their own. */
 void iris_tls_release(iris_tls *tls);
-
-/* ---- Listeners and connections -------------------------------------------- */
 
 #define IRIS_TCP_REUSE_PORT 1u
 #define IRIS_TCP_DUAL_STACK 2u
@@ -268,8 +260,6 @@ typedef struct iris_peer {
 /* Fails with IRIS_E_NOT_OPEN unless the connection is open or closing
  * (also after it has closed). */
 int iris_peer_info(iris_loop *loop, iris_conn conn, iris_peer *out);
-
-/* ---- Events --------------------------------------------------------------- */
 
 typedef enum iris_event_type {
     IRIS_EVENT_OPENED = 1,

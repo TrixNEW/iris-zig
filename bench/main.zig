@@ -190,9 +190,6 @@ const Pki = struct {
 
 const conn_options: iris.ConnOptions = .{ .max_message = max_size };
 
-// ---------------------------------------------------------------------------
-// Iris
-
 /// A receiving loop on its own thread and a sending loop on this one.
 const Env = struct {
     sink: Sink,
@@ -434,7 +431,6 @@ fn irisConnect(t: Transport, total: u32, concurrency: u32) !void {
     });
 }
 
-// ---------------------------------------------------------------------------
 // Raw sockets: the same DATA framing over blocking sockets, with no
 // authentication, encryption, acknowledgements or event loop.
 
@@ -592,9 +588,6 @@ fn rawLatency(t: Transport, size: usize, rate: u64) !void {
     reportLatency(t, size, 1, rate, &r.sink.hist, late, threadCpuNs(server_tid) - s_cpu0, now() - t0);
 }
 
-// ---------------------------------------------------------------------------
-// Reporting
-
 fn us(v: u64) f64 {
     return @as(f64, @floatFromInt(v)) / 1000;
 }
@@ -624,8 +617,6 @@ fn reportLatency(t: Transport, size: usize, n: u32, rate: u64, h: *const Histogr
         late,                  pct(s_cpu, elapsed),   peakRssMiB(),
     });
 }
-
-// ---------------------------------------------------------------------------
 
 fn selected(comptime fmt: []const u8, args: anytype) bool {
     var buf: [128]u8 = undefined;
@@ -709,7 +700,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Soak: steady mixed traffic with connection churn over Unix and TLS,
 // checking that memory and descriptors stay flat and nothing is lost.
 
