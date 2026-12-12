@@ -1054,6 +1054,7 @@ fn applyTcpOptions(fd_: sys.fd_t, o: ConnOptions) void {
 fn create(loop: *Loop, fd_: sys.fd_t, transport: Transport, opts: ConnOptions, listener: ?Listener, user: u64) Allocator.Error!*Connection {
     const c = try loop.gpa.create(Connection);
     errdefer loop.gpa.destroy(c);
+    const created = sys.now();
     c.* = .{
         .handle = 0,
         .fd = fd_,
@@ -1062,9 +1063,9 @@ fn create(loop: *Loop, fd_: sys.fd_t, transport: Transport, opts: ConnOptions, l
         .listener = listener,
         .user = user,
         .opts = opts,
-        .created = loop.now,
-        .last_rx = loop.now,
-        .last_tx = loop.now,
+        .created = created,
+        .last_rx = created,
+        .last_tx = created,
     };
     // Room for this connection's opened, writable and closed events (at
     // most one of each is queued at a time), so queueing never fails.
@@ -1242,7 +1243,7 @@ fn startClose(loop: *Loop, c: *Connection, code: frame.CloseCode) void {
     std.debug.assert(c.state == .open);
     c.state = .closing;
     c.close_code = @backingInt(code);
-    c.drain_deadline = loop.now + @as(i64, c.opts.drain_timeout_ms) * std.time.ns_per_ms;
+    c.drain_deadline = sys.now() + @as(i64, c.opts.drain_timeout_ms) * std.time.ns_per_ms;
     loop.scheduleSweep(c.drain_deadline);
     loop.dirty.push(c);
 }
@@ -1370,8 +1371,8 @@ pub fn setPaused(loop: *Loop, handle: Conn, paused: bool) void {
         }
     } else if (c.state != .closed) {
         // Input waited unread; the idle and frame clocks restart from here.
-        c.last_rx = loop.now;
-        if (c.partial_since != 0) c.partial_since = loop.now;
+        c.last_rx = sys.now();
+        if (c.partial_since != 0) c.partial_since = c.last_rx;
         loop.ready.push(c);
     }
 }
@@ -1447,7 +1448,7 @@ pub fn poll(loop: *Loop, timeout_ms: i32) void {
     for (events[0..n]) |ev| loop.dispatch(ev);
 
     if (loop.sweep_cursor == null and loop.now >= loop.next_sweep) loop.startSweep();
-    if (loop.sweep_cursor != null) loop.sweep();
+    if (loop.sweep_cursor != null) loop.sweep(n == events.len);
     loop.flushDirty();
 }
 
@@ -2077,7 +2078,21 @@ fn startSweep(loop: *Loop) void {
 }
 
 /// Continues the pass in progress within the per-poll budget.
-fn sweep(loop: *Loop) void {
+fn readDeadline(c: *const Connection, now: i64) ?CloseReason {
+    const ms = std.time.ns_per_ms;
+    switch (c.state) {
+        .closed => return null,
+        .connecting, .handshake, .preface => return if (now - c.created >= @as(i64, c.opts.handshake_timeout_ms) * ms) .handshake_timeout else null,
+        .closing => if (now >= c.drain_deadline) return .drain_timeout,
+        .open => {},
+    }
+    if (c.paused or c.starved.linked) return null;
+    if (c.partial_since != 0 and now - c.partial_since >= @as(i64, c.opts.frame_timeout_ms) * ms) return .frame_timeout;
+    if (c.state == .open and c.opts.idle_timeout_ms != 0 and now - c.last_rx >= c.idleTimeoutNs()) return .idle_timeout;
+    return null;
+}
+
+fn sweep(loop: *Loop, batch_full: bool) void {
     const now = loop.now;
     const interval = @as(i64, loop.options.sweep_interval_ms) * std.time.ns_per_ms;
     var budget: u32 = sweep_budget;
@@ -2101,72 +2116,48 @@ fn sweep(loop: *Loop) void {
             loop.fail(c, .write_timeout);
             continue;
         }
-        // Input that has arrived but not been read yet may be what a
-        // deadline waits for, e.g. after the process was stalled: judge the
-        // connection at the next pass, once `next` has read it. Only one
-        // pass, so a peer whose input never runs out cannot evade deadlines.
-        if (!c.deadline_deferred and c.state != .closed and !c.paused and !c.starved.linked and (c.readable or c.ready.linked)) {
-            c.deadline_deferred = true;
-            loop.scheduleSweep(now + interval);
+        if (readDeadline(c, now)) |reason| {
+            // After a stall the readable edge may still be in epoll's next batch.
+            if (!c.deadline_deferred and !c.paused and !c.starved.linked and (batch_full or c.readable or c.ready.linked)) {
+                c.deadline_deferred = true;
+                if (batch_full and c.state != .connecting) {
+                    c.readable = true;
+                    loop.ready.push(c);
+                }
+                loop.scheduleSweep(now + interval);
+                continue;
+            }
+            budget -|= sweep_write_cost;
+            loop.fail(c, reason);
             continue;
         }
         c.deadline_deferred = false;
-        switch (c.state) {
-            .closed => continue,
-            .connecting, .handshake, .preface => {
-                if (now - c.created >= @as(i64, c.opts.handshake_timeout_ms) * ms) {
-                    budget -|= sweep_write_cost;
-                    loop.fail(c, .handshake_timeout);
-                    continue;
-                }
-            },
-            .open, .closing => {
-                if (c.state == .closing and now >= c.drain_deadline) {
-                    budget -|= sweep_write_cost;
-                    loop.fail(c, .drain_timeout);
-                    continue;
-                }
-                // A paused or starved connection is not read, so a frame
-                // that does not finish, or silence, says nothing about the
-                // peer. Their clocks restart when reading resumes.
-                const reading = !c.paused and !c.starved.linked;
-                if (reading and c.partial_since != 0 and now - c.partial_since >= @as(i64, c.opts.frame_timeout_ms) * ms) {
-                    budget -|= sweep_write_cost;
-                    loop.fail(c, .frame_timeout);
-                    continue;
-                }
-                if (c.state == .open) {
-                    const quiet = now - c.last_rx;
-                    if (c.opts.idle_timeout_ms != 0 and reading and quiet >= c.idleTimeoutNs()) {
-                        budget -|= sweep_write_cost;
-                        loop.fail(c, .idle_timeout);
-                        continue;
-                    }
-                    // The peer of a paused connection hung up or its
-                    // transport failed: nothing more will arrive. What did
-                    // arrive waits unread for idle_timeout_ms in case the
-                    // application resumes, then the connection is closed.
-                    if (c.paused and c.hangup_at != 0 and c.opts.idle_timeout_ms != 0 and now - @max(c.hangup_at, c.last_rx) >= c.idleTimeoutNs()) {
-                        budget -|= sweep_write_cost;
-                        const e = sys.socketError(c.fd);
-                        loop.fail(c, if (e == .SUCCESS) .peer_eof else transportReason(e));
-                        continue;
-                    }
-                    if (c.opts.heartbeat_ms != 0 and quiet >= @as(i64, c.opts.heartbeat_ms) * ms and !c.ping_out) {
-                        var payload: [8]u8 = undefined;
-                        std.mem.writeInt(i64, &payload, now, .big);
-                        budget -|= sweep_write_cost;
-                        if (!loop.appendControl(c, .ping, &payload)) continue;
-                        c.ping_out = true;
-                        loop.dirty.push(c);
-                    }
-                    if (c.delivery.received != c.ack_sent and now - c.unacked_since >= ack_interval_ns and c.tx_control < max_control_queued) {
-                        budget -|= sweep_write_cost;
-                        if (!loop.queueAck(c)) continue;
-                        loop.dirty.push(c);
-                    }
-                }
-            },
+        if (c.state == .closed) continue;
+        if (c.state == .open) {
+            const quiet = now - c.last_rx;
+            // The peer of a paused connection hung up or its
+            // transport failed: nothing more will arrive. What did
+            // arrive waits unread for idle_timeout_ms in case the
+            // application resumes, then the connection is closed.
+            if (c.paused and c.hangup_at != 0 and c.opts.idle_timeout_ms != 0 and now - @max(c.hangup_at, c.last_rx) >= c.idleTimeoutNs()) {
+                budget -|= sweep_write_cost;
+                const e = sys.socketError(c.fd);
+                loop.fail(c, if (e == .SUCCESS) .peer_eof else transportReason(e));
+                continue;
+            }
+            if (c.opts.heartbeat_ms != 0 and quiet >= @as(i64, c.opts.heartbeat_ms) * ms and !c.ping_out) {
+                var payload: [8]u8 = undefined;
+                std.mem.writeInt(i64, &payload, now, .big);
+                budget -|= sweep_write_cost;
+                if (!loop.appendControl(c, .ping, &payload)) continue;
+                c.ping_out = true;
+                loop.dirty.push(c);
+            }
+            if (c.delivery.received != c.ack_sent and now - c.unacked_since >= ack_interval_ns and c.tx_control < max_control_queued) {
+                budget -|= sweep_write_cost;
+                if (!loop.queueAck(c)) continue;
+                loop.dirty.push(c);
+            }
         }
         loop.scheduleSweep(now + interval);
     }
@@ -2272,6 +2263,34 @@ test "receiving cannot deadlock when starved connections hold all the memory" {
         loop.rx_bytes -= x.rx.mem.len;
         x.rx.mem = &.{};
     }
+}
+
+test "deadlines start at the operation and a full epoll batch allows one last read" {
+    const loop = try Loop.init(std.testing.allocator, .{});
+    defer loop.deinit();
+    const fd = switch (sys.socket(linux.AF.UNIX, linux.SOCK.STREAM, 0)) {
+        .ok => |v| v,
+        .err => return error.SystemResources,
+    };
+    loop.now -= 60 * std.time.ns_per_s;
+    const c = loop.create(fd, .unix, .{}, null, 0) catch |err| {
+        sys.close(fd);
+        return err;
+    };
+    try std.testing.expect(readDeadline(c, sys.now()) == null);
+    c.state = .open;
+    c.last_rx = loop.now;
+    loop.now = sys.now();
+    loop.startSweep();
+    loop.sweep(true);
+    try std.testing.expect(c.readable and c.ready.linked and c.deadline_deferred);
+    loop.now -= 60 * std.time.ns_per_s;
+    const handle: Conn = @fromBackingInt(c.handle);
+    loop.setPaused(handle, true);
+    loop.setPaused(handle, false);
+    try std.testing.expect(readDeadline(c, sys.now()) == null);
+    loop.close(handle, .graceful);
+    try std.testing.expect(readDeadline(c, sys.now()) == null);
 }
 
 test "the write clock starts when the send queue stops being empty" {
