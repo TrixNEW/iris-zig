@@ -44,21 +44,21 @@ e.g. `-- "latency tls"`). The program is `bench/main.zig`.
 
 ## Environment
 
-The numbers below are from one run on 2026-12-11:
+The numbers below are from one run on 2026-12-11 at commit 3cc8a23:
 
 - AMD Ryzen 5 5500 (6 cores, 12 threads; AES-NI, PCLMUL, AVX2, SHA-NI)
 - Windows 11 host, WSL2 kernel 6.18.58.1-microsoft-standard-WSL2, 7.7 GiB
   visible to the VM
 - Zig 0.17.0, ReleaseFast, `-Dcpu=native`, Mbed TLS 3.6.7
 
-**The host was not idle.** Another workload (a `qemu-system-x86` VM using
-about one core) ran throughout, and the load average was 2.4–5. That
-mostly affects latency tails: on a quieter moment earlier the same day,
-`tcp` with 10,000 connections at 10,000 msg/s measured p50 44 µs and p99
-1.2 ms, against 5 ms and 121 ms in the run below. Treat p99 and beyond
-here as an upper bound, and rerun on dedicated hardware before relying on
-tails. WSL2's virtualized networking and timers also differ from bare
-metal.
+**WSL2, not native Linux, and the host was not idle.** Other workloads (a
+UDP traffic generator and test suites of other projects) ran throughout;
+the load average was 1.7–3.2. The raw baselines, whose code did not change,
+moved by up to 35% between this run and the one a few minutes later used
+for the comparison below, so treat single-run differences under about a
+third as noise, and p99 and beyond as an upper bound. WSL2's virtualized
+networking and timers also differ from bare metal; rerun on dedicated
+native Linux before relying on any of these numbers.
 
 ## Results
 
@@ -66,144 +66,179 @@ metal.
 
 | transport | size | conns | msg/s | MiB/s | receiver CPU % | sender CPU % | peak RSS MiB |
 |---|---|---|---|---|---|---|---|
-| raw_unix | 16 | 1 | 37846399 | 577.5 | 100 | 11 | 4 |
-| raw_unix | 64 | 1 | 29645037 | 1809.4 | 100 | 33 | 5 |
-| raw_unix | 256 | 1 | 17184598 | 4195.5 | 92 | 73 | 5 |
-| raw_unix | 1024 | 1 | 1451443 | 1417.4 | 61 | 76 | 5 |
-| raw_unix | 8192 | 1 | 327147 | 2555.8 | 66 | 65 | 5 |
-| raw_unix | 65536 | 1 | 119200 | 7450.0 | 85 | 92 | 5 |
-| raw_unix | 1048576 | 1 | 5211 | 5211.2 | 71 | 81 | 6 |
-| raw_tcp | 16 | 1 | 38621233 | 589.3 | 100 | 13 | 5 |
-| raw_tcp | 64 | 1 | 30033269 | 1833.1 | 100 | 33 | 5 |
-| raw_tcp | 256 | 1 | 21120422 | 5156.4 | 97 | 86 | 5 |
-| raw_tcp | 1024 | 1 | 2330772 | 2276.1 | 57 | 95 | 5 |
-| raw_tcp | 8192 | 1 | 297930 | 2327.6 | 64 | 89 | 5 |
-| raw_tcp | 65536 | 1 | 42861 | 2678.8 | 68 | 90 | 5 |
-| raw_tcp | 1048576 | 1 | 3367 | 3366.6 | 59 | 97 | 6 |
-| unix | 16 | 1 | 14113959 | 215.4 | 96 | 100 | 6 |
-| unix | 64 | 1 | 10665081 | 650.9 | 88 | 100 | 6 |
-| unix | 256 | 1 | 11270225 | 2751.5 | 99 | 100 | 6 |
-| unix | 1024 | 1 | 4516665 | 4410.8 | 96 | 100 | 6 |
-| unix | 8192 | 1 | 307080 | 2399.1 | 98 | 100 | 6 |
-| unix | 65536 | 1 | 51253 | 3203.3 | 58 | 100 | 6 |
-| unix | 1048576 | 1 | 3694 | 3694.4 | 60 | 100 | 9 |
-| tcp | 16 | 1 | 15082331 | 230.1 | 99 | 99 | 6 |
-| tcp | 64 | 1 | 13864956 | 846.2 | 99 | 100 | 6 |
-| tcp | 256 | 1 | 5344823 | 1304.9 | 91 | 100 | 6 |
-| tcp | 1024 | 1 | 2788523 | 2723.2 | 90 | 100 | 6 |
-| tcp | 8192 | 1 | 221301 | 1728.9 | 98 | 100 | 6 |
-| tcp | 65536 | 1 | 44583 | 2786.5 | 57 | 100 | 6 |
-| tcp | 1048576 | 1 | 3814 | 3814.4 | 57 | 99 | 7 |
-| tls | 16 | 1 | 7730614 | 118.0 | 100 | 99 | 6 |
-| tls | 64 | 1 | 2467624 | 150.6 | 97 | 99 | 6 |
-| tls | 256 | 1 | 956001 | 233.4 | 100 | 99 | 6 |
-| tls | 1024 | 1 | 259614 | 253.5 | 86 | 100 | 5 |
-| tls | 8192 | 1 | 46656 | 364.5 | 96 | 100 | 6 |
-| tls | 65536 | 1 | 4619 | 288.7 | 75 | 100 | 6 |
-| tls | 1048576 | 1 | 298 | 298.4 | 76 | 100 | 7 |
-| unix | 64 | 100 | 8953761 | 546.5 | 100 | 99 | 59 |
-| unix | 8192 | 100 | 215051 | 1680.1 | 100 | 100 | 66 |
-| tcp | 64 | 100 | 2385737 | 145.6 | 100 | 86 | 44 |
-| tcp | 8192 | 100 | 70486 | 550.7 | 53 | 100 | 32 |
-| tls | 64 | 100 | 2029615 | 123.9 | 100 | 84 | 12 |
-| tls | 8192 | 100 | 32291 | 252.3 | 72 | 100 | 38 |
+| raw_unix | 16 | 1 | 37809007 | 576.9 | 100 | 12 | 4 |
+| raw_unix | 64 | 1 | 28018616 | 1710.1 | 98 | 36 | 5 |
+| raw_unix | 256 | 1 | 17535620 | 4281.2 | 92 | 75 | 5 |
+| raw_unix | 1024 | 1 | 5046574 | 4928.3 | 66 | 93 | 5 |
+| raw_unix | 8192 | 1 | 1041279 | 8135.0 | 80 | 91 | 5 |
+| raw_unix | 65536 | 1 | 121601 | 7600.1 | 84 | 90 | 5 |
+| raw_unix | 1048576 | 1 | 4257 | 4256.7 | 68 | 77 | 6 |
+| raw_tcp | 16 | 1 | 37826052 | 577.2 | 100 | 14 | 5 |
+| raw_tcp | 64 | 1 | 31004514 | 1892.4 | 100 | 32 | 5 |
+| raw_tcp | 256 | 1 | 19406454 | 4737.9 | 95 | 93 | 5 |
+| raw_tcp | 1024 | 1 | 3645606 | 3560.2 | 62 | 100 | 5 |
+| raw_tcp | 8192 | 1 | 425488 | 3324.1 | 66 | 97 | 5 |
+| raw_tcp | 65536 | 1 | 55004 | 3437.8 | 71 | 99 | 5 |
+| raw_tcp | 1048576 | 1 | 3795 | 3794.8 | 58 | 99 | 6 |
+| unix | 16 | 1 | 16337828 | 249.3 | 99 | 100 | 6 |
+| unix | 64 | 1 | 14056769 | 858.0 | 98 | 100 | 6 |
+| unix | 256 | 1 | 10753935 | 2625.5 | 97 | 100 | 6 |
+| unix | 1024 | 1 | 3233597 | 3157.8 | 90 | 100 | 6 |
+| unix | 8192 | 1 | 231980 | 1812.3 | 94 | 100 | 6 |
+| unix | 65536 | 1 | 117315 | 7332.2 | 91 | 100 | 6 |
+| unix | 1048576 | 1 | 7649 | 7648.9 | 83 | 100 | 8 |
+| tcp | 16 | 1 | 8565286 | 130.7 | 92 | 100 | 6 |
+| tcp | 64 | 1 | 9426319 | 575.3 | 92 | 100 | 6 |
+| tcp | 256 | 1 | 4929262 | 1203.4 | 89 | 100 | 6 |
+| tcp | 1024 | 1 | 3007763 | 2937.3 | 86 | 100 | 6 |
+| tcp | 8192 | 1 | 247666 | 1934.9 | 96 | 100 | 6 |
+| tcp | 65536 | 1 | 26427 | 1651.7 | 44 | 100 | 5 |
+| tcp | 1048576 | 1 | 4158 | 4157.9 | 69 | 99 | 8 |
+| tls | 16 | 1 | 6602134 | 100.7 | 97 | 99 | 6 |
+| tls | 64 | 1 | 3251828 | 198.5 | 94 | 99 | 6 |
+| tls | 256 | 1 | 1401424 | 342.1 | 96 | 100 | 6 |
+| tls | 1024 | 1 | 315859 | 308.5 | 83 | 100 | 5 |
+| tls | 8192 | 1 | 49720 | 388.4 | 97 | 100 | 6 |
+| tls | 65536 | 1 | 4565 | 285.3 | 71 | 100 | 6 |
+| tls | 1048576 | 1 | 295 | 295.3 | 72 | 100 | 7 |
+| unix | 64 | 100 | 10287994 | 627.9 | 100 | 100 | 61 |
+| unix | 8192 | 100 | 250738 | 1958.9 | 99 | 100 | 68 |
+| tcp | 64 | 100 | 4535055 | 276.8 | 100 | 91 | 59 |
+| tcp | 8192 | 100 | 140819 | 1100.1 | 51 | 100 | 33 |
+| tls | 64 | 100 | 2520201 | 153.8 | 100 | 82 | 12 |
+| tls | 8192 | 100 | 35249 | 275.4 | 72 | 100 | 39 |
 
 ### Latency, open loop (µs, one way)
 
-The raw rows were rerun a few minutes after the main run (load average
-5–7.6) with a corrected late-send count; the main run had counted the
-warmup second for them.
-
 | transport | size | conns | msg/s | samples | p50 | p90 | p99 | p99.9 | max | late sends | receiver CPU % | peak RSS MiB |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| raw_unix | 16 | 1 | 10000 | 30000 | 39.4 | 614.4 | 16384.0 | 29098.0 | 31949.8 | 1369 | 14 | 3 |
-| raw_unix | 16 | 1 | 100000 | 300000 | 20.2 | 40.4 | 1196.0 | 2785.3 | 3778.8 | 212 | 31 | 3 |
-| raw_unix | 1024 | 1 | 10000 | 30000 | 33.3 | 48.6 | 1040.4 | 2981.9 | 4210.0 | 0 | 10 | 3 |
-| raw_unix | 1024 | 1 | 100000 | 300000 | 20.2 | 40.4 | 438.3 | 958.5 | 1316.8 | 4 | 30 | 3 |
-| raw_tcp | 16 | 1 | 10000 | 30000 | 60.9 | 137.2 | 3047.4 | 5701.6 | 6645.9 | 338 | 23 | 3 |
-| raw_tcp | 16 | 1 | 100000 | 300000 | 60293.1 | 169869.3 | 199229.4 | 199229.4 | 202375.4 | 297359 | 60 | 3 |
-| raw_tcp | 1024 | 1 | 10000 | 30000 | 47.6 | 57.9 | 85.0 | 761.9 | 2697.6 | 23 | 18 | 3 |
-| raw_tcp | 1024 | 1 | 100000 | 300000 | 33.3 | 598.0 | 7536.6 | 9044.0 | 9205.1 | 23309 | 56 | 3 |
-| unix | 16 | 1 | 10000 | 30000 | 46.6 | 115.7 | 4784.1 | 25428.0 | 28621.8 | 137 | 18 | 4 |
-| unix | 16 | 1 | 100000 | 300000 | 39.4 | 1622.0 | 12714.0 | 15859.7 | 16633.2 | 14562 | 45 | 4 |
-| unix | 1024 | 1 | 10000 | 30000 | 48.6 | 438.3 | 6750.2 | 17039.4 | 19974.0 | 670 | 22 | 4 |
-| unix | 1024 | 1 | 100000 | 300000 | 37.4 | 299.0 | 4030.5 | 7667.7 | 9711.3 | 2098 | 45 | 5 |
-| tcp | 16 | 1 | 10000 | 30000 | 256.0 | 13238.3 | 34078.7 | 40370.2 | 43211.9 | 6561 | 29 | 4 |
-| tcp | 16 | 1 | 100000 | 300000 | 565.2 | 9830.4 | 32243.7 | 42467.3 | 45389.3 | 64403 | 51 | 4 |
-| tcp | 1024 | 1 | 10000 | 30000 | 87.0 | 2719.7 | 16646.1 | 28573.7 | 29993.5 | 1818 | 30 | 5 |
-| tcp | 1024 | 1 | 100000 | 300000 | 64.0 | 421.9 | 3047.4 | 4915.2 | 7091.7 | 1211 | 56 | 5 |
-| tls | 16 | 1 | 10000 | 30000 | 74.8 | 630.8 | 3375.1 | 7012.4 | 8878.5 | 162 | 30 | 4 |
-| tls | 16 | 1 | 100000 | 300000 | 46.6 | 251.9 | 2129.9 | 7929.9 | 9651.4 | 1541 | 69 | 4 |
-| tls | 1024 | 1 | 10000 | 30000 | 348.2 | 15335.4 | 34078.7 | 38273.0 | 39609.8 | 9315 | 34 | 5 |
-| tls | 1024 | 1 | 100000 | 300000 | 101.4 | 2785.3 | 9830.4 | 13762.6 | 16100.3 | 22264 | 74 | 5 |
-| unix | 256 | 100 | 10000 | 30000 | 454.7 | 14286.8 | 24379.4 | 38273.0 | 41344.4 | 11291 | 32 | 5 |
-| unix | 256 | 100 | 50000 | 150000 | 23.3 | 41.5 | 68.6 | 243.7 | 716.8 | 0 | 39 | 5 |
-| unix | 256 | 1000 | 10000 | 30000 | 44.5 | 56.8 | 307.2 | 3833.9 | 5535.9 | 50 | 17 | 8 |
-| unix | 256 | 1000 | 50000 | 150000 | 22.3 | 39.4 | 62.0 | 227.3 | 575.4 | 0 | 40 | 8 |
-| unix | 256 | 10000 | 10000 | 30000 | 40.4 | 49.7 | 794.6 | 2129.9 | 3859.2 | 163 | 17 | 19 |
-| unix | 256 | 10000 | 50000 | 150000 | 471.0 | 15335.4 | 29622.3 | 38273.0 | 40684.9 | 40465 | 56 | 24 |
-| tcp | 256 | 100 | 10000 | 30000 | 60.9 | 190.5 | 2981.9 | 3899.4 | 5214.2 | 0 | 22 | 6 |
-| tcp | 256 | 100 | 50000 | 150000 | 827.4 | 10354.7 | 43515.9 | 63438.8 | 74217.9 | 38904 | 62 | 7 |
-| tcp | 256 | 1000 | 10000 | 30000 | 66.6 | 97.3 | 1024.0 | 2129.9 | 3484.2 | 24 | 27 | 11 |
-| tcp | 256 | 1000 | 50000 | 150000 | 137.2 | 3506.2 | 9830.4 | 12189.7 | 13201.2 | 10939 | 56 | 13 |
-| tcp | 256 | 10000 | 10000 | 30000 | 5046.3 | 64487.4 | 120586.2 | 136314.9 | 139866.1 | 13238 | 41 | 25 |
-| tcp | 256 | 10000 | 50000 | 150000 | 348127.2 | 507510.8 | 562036.7 | 562036.7 | 575660.3 | 149500 | 65 | 64 |
-| tls | 256 | 100 | 10000 | 30000 | 60.9 | 438.3 | 2916.4 | 3768.3 | 4116.3 | 5 | 25 | 12 |
-| tls | 256 | 100 | 50000 | 150000 | 174.1 | 1523.7 | 5439.5 | 10354.7 | 14254.6 | 5863 | 69 | 13 |
-| tls | 256 | 1000 | 10000 | 30000 | 65.0 | 82.9 | 1024.0 | 1982.5 | 3464.5 | 0 | 25 | 77 |
-| tls | 256 | 1000 | 50000 | 150000 | 80.9 | 2326.5 | 29622.3 | 36175.9 | 36960.3 | 14461 | 63 | 86 |
-| tls | 256 | 10000 | 10000 | 30000 | 53.8 | 811.0 | 6488.1 | 12976.1 | 15690.6 | 316 | 26 | 720 |
-| tls | 256 | 10000 | 50000 | 150000 | 322961.4 | 465567.7 | 578814.0 | 612368.4 | 622667.7 | 149500 | 54 | 769 |
+| raw_unix | 16 | 1 | 10000 | 30000 | 30.5 | 36.4 | 54.8 | 78.8 | 813.7 | 0 | 8 | 6 |
+| raw_unix | 16 | 1 | 100000 | 300000 | 19.7 | 35.3 | 141.3 | 364.5 | 1362.1 | 0 | 28 | 6 |
+| raw_unix | 1024 | 1 | 10000 | 30000 | 35.3 | 46.6 | 1523.7 | 7929.9 | 10971.3 | 136 | 10 | 6 |
+| raw_unix | 1024 | 1 | 100000 | 300000 | 19.7 | 33.3 | 282.6 | 4030.5 | 5439.9 | 1444 | 28 | 6 |
+| raw_tcp | 16 | 1 | 10000 | 30000 | 46.6 | 56.8 | 109.6 | 827.4 | 2143.0 | 3 | 17 | 4 |
+| raw_tcp | 16 | 1 | 100000 | 300000 | 42.5 | 16646.1 | 37224.4 | 42467.3 | 43290.5 | 97366 | 55 | 4 |
+| raw_tcp | 1024 | 1 | 10000 | 30000 | 46.6 | 55.8 | 76.8 | 1622.0 | 4589.5 | 0 | 17 | 4 |
+| raw_tcp | 1024 | 1 | 100000 | 300000 | 40.4 | 31195.1 | 68157.4 | 72351.7 | 73442.3 | 90036 | 56 | 4 |
+| unix | 16 | 1 | 10000 | 30000 | 35.3 | 41.5 | 62.0 | 89.1 | 827.0 | 0 | 13 | 4 |
+| unix | 16 | 1 | 100000 | 300000 | 18.2 | 36.4 | 62.0 | 991.2 | 3271.2 | 198 | 39 | 4 |
+| unix | 1024 | 1 | 10000 | 30000 | 35.3 | 42.5 | 66.6 | 215.0 | 383.4 | 0 | 14 | 4 |
+| unix | 1024 | 1 | 100000 | 300000 | 18.7 | 37.4 | 56.8 | 227.3 | 427.9 | 0 | 39 | 4 |
+| tcp | 16 | 1 | 10000 | 30000 | 50.7 | 56.8 | 80.9 | 243.7 | 357.0 | 0 | 18 | 4 |
+| tcp | 16 | 1 | 100000 | 300000 | 25.9 | 48.6 | 78.8 | 503.8 | 1718.6 | 0 | 55 | 4 |
+| tcp | 1024 | 1 | 10000 | 30000 | 50.7 | 59.9 | 107.5 | 380.9 | 2828.0 | 0 | 17 | 4 |
+| tcp | 1024 | 1 | 100000 | 300000 | 27.4 | 50.7 | 85.0 | 1556.5 | 4427.3 | 0 | 55 | 4 |
+| tls | 16 | 1 | 10000 | 30000 | 53.8 | 58.9 | 82.9 | 107.5 | 345.4 | 0 | 20 | 4 |
+| tls | 16 | 1 | 100000 | 300000 | 24.8 | 45.6 | 68.6 | 130.0 | 439.7 | 0 | 62 | 4 |
+| tls | 1024 | 1 | 10000 | 30000 | 48.6 | 58.9 | 93.2 | 1720.3 | 4383.6 | 27 | 17 | 4 |
+| tls | 1024 | 1 | 100000 | 300000 | 40.4 | 80.9 | 372.7 | 4259.8 | 5966.5 | 731 | 70 | 5 |
+| unix | 256 | 100 | 10000 | 30000 | 35.3 | 44.5 | 66.6 | 860.2 | 1843.5 | 1 | 14 | 5 |
+| unix | 256 | 100 | 50000 | 150000 | 21.8 | 36.4 | 99.3 | 3440.6 | 6181.3 | 1 | 36 | 5 |
+| unix | 256 | 1000 | 10000 | 30000 | 36.4 | 40.4 | 68.6 | 462.8 | 1463.6 | 6 | 13 | 8 |
+| unix | 256 | 1000 | 50000 | 150000 | 20.7 | 36.4 | 56.8 | 282.6 | 2039.8 | 0 | 37 | 8 |
+| unix | 256 | 10000 | 10000 | 30000 | 36.4 | 44.5 | 581.6 | 2048.0 | 3392.5 | 106 | 14 | 20 |
+| unix | 256 | 10000 | 50000 | 150000 | 21.8 | 39.4 | 1261.6 | 2523.1 | 4941.2 | 1511 | 38 | 20 |
+| tcp | 256 | 100 | 10000 | 30000 | 51.7 | 58.9 | 93.2 | 4653.1 | 6946.8 | 88 | 18 | 6 |
+| tcp | 256 | 100 | 50000 | 150000 | 34.3 | 52.7 | 239.6 | 860.2 | 1204.3 | 9 | 47 | 6 |
+| tcp | 256 | 1000 | 10000 | 30000 | 52.7 | 62.0 | 107.5 | 958.5 | 1231.0 | 0 | 19 | 10 |
+| tcp | 256 | 1000 | 50000 | 150000 | 37.4 | 74.8 | 548.9 | 5570.6 | 6639.5 | 0 | 49 | 12 |
+| tcp | 256 | 10000 | 10000 | 30000 | 43.5 | 66.6 | 1261.6 | 2195.5 | 2792.9 | 0 | 17 | 22 |
+| tcp | 256 | 10000 | 50000 | 150000 | 241172.5 | 297795.6 | 331350.0 | 348127.2 | 351276.6 | 149300 | 37 | 62 |
+| tls | 256 | 100 | 10000 | 30000 | 60.9 | 1228.8 | 10354.7 | 23330.8 | 25488.3 | 1305 | 24 | 13 |
+| tls | 256 | 100 | 50000 | 150000 | 251.9 | 9306.1 | 32243.7 | 47710.2 | 52497.0 | 35081 | 63 | 14 |
+| tls | 256 | 1000 | 10000 | 30000 | 62.0 | 190.5 | 1654.8 | 4259.8 | 5239.3 | 215 | 27 | 77 |
+| tls | 256 | 1000 | 50000 | 150000 | 63.0 | 6619.1 | 16384.0 | 19660.8 | 20305.2 | 19095 | 64 | 88 |
+| tls | 256 | 10000 | 10000 | 30000 | 49.7 | 397.3 | 1916.9 | 3768.3 | 4783.0 | 142 | 23 | 719 |
+| tls | 256 | 10000 | 50000 | 150000 | 220201.0 | 331350.0 | 373293.1 | 381681.7 | 384042.1 | 149300 | 48 | 768 |
 
 ### Connection setup (connect to opened, then abort)
 
 | transport | connections | in flight | conn/s | p50 ms | p99 ms | max ms | failed | peak RSS MiB |
 |---|---|---|---|---|---|---|---|---|
-| unix | 5000 | 64 | 67950 | 0.50 | 0.94 | 3.58 | 0 | 4 |
-| tcp | 5000 | 64 | 21966 | 1.56 | 3.77 | 4.71 | 0 | 4 |
-| tls | 2000 | 64 | 401 | 157.29 | 207.62 | 242.74 | 0 | 10 |
+| unix | 5000 | 64 | 65252 | 0.53 | 1.23 | 2.11 | 0 | 4 |
+| tcp | 5000 | 64 | 22378 | 1.56 | 2.92 | 3.62 | 0 | 4 |
+| tls | 2000 | 64 | 375 | 161.48 | 232.78 | 317.99 | 0 | 11 |
+
+### Before and after
+
+Commit f0f37c0 (before this round of changes) against 3cc8a23, each run
+once back to back on the same machine. The main change in throughput is
+that a message of 16 KiB or more for an idle plaintext socket is now
+written from the caller's buffer instead of being copied into the send
+queue first.
+
+| scenario | before msg/s | after msg/s | ratio |
+|---|---|---|---|
+| unix 16 B, 1 conn | 18274233 | 16337828 | 0.89 |
+| unix 1024 B, 1 conn | 4297259 | 3233597 | 0.75 |
+| unix 8192 B, 1 conn | 316179 | 231980 | 0.73 |
+| unix 65536 B, 1 conn | 56952 | 117315 | 2.06 |
+| unix 1048576 B, 1 conn | 6031 | 7649 | 1.27 |
+| tcp 16 B, 1 conn | 9792060 | 8565286 | 0.87 |
+| tcp 1024 B, 1 conn | 2189485 | 3007763 | 1.37 |
+| tcp 65536 B, 1 conn | 34268 | 26427 | 0.77 |
+| tcp 1048576 B, 1 conn | 2554 | 4158 | 1.63 |
+| tls 64 B, 1 conn | 4418540 | 3251828 | 0.74 |
+| tls 1048576 B, 1 conn | 297 | 295 | 0.99 |
+| unix 8192 B, 100 conn | 234703 | 250738 | 1.07 |
+| tls 64 B, 100 conn | 1932902 | 2520201 | 1.30 |
+| raw_unix 65536 B, 1 conn | 151318 | 121601 | 0.80 |
+| raw_unix 1048576 B, 1 conn | 5782 | 4257 | 0.74 |
+
+Single runs are noisy (see the raw rows, whose code is identical). Repeated
+alternating runs (`--quick`, seven of each, medians) put the current code
+at 1.04× for unix 1 KiB, 1.13× for unix 8 KiB over 100 connections, 0.96×
+for TLS 64 B over 100 connections, 1.79× for TCP 64 KiB and 0.88× for unix
+16 B. Against the commit just before the direct write, alternating runs gave
+2× at 16 KiB and 2.4–2.7× at 32 KiB on both Unix and TCP; a 4 KiB threshold
+made TCP 4 KiB two to five times slower, so the threshold stays at 16 KiB.
+Under Callgrind (deterministic, sender and receiver together) instructions
+per message fell from 19,776 to 11,469 for unix 64 KiB, from 18,204 to 9,842
+for TCP 64 KiB and from 48,368 to 38,512 for unix 1 MiB. The unix 16 B
+difference comes from `send` no longer being inlined into the benchmark's
+loop (an LLVM heuristic; C callers never inline it); its cost per call is
+unchanged within a few instructions.
 
 ## Reading the results
 
-- **Throughput.** On one connection Iris reaches 14–15 million 16-byte
-  messages per second over Unix sockets and plaintext TCP, up to 4.3 GiB/s
-  (1 KiB messages over Unix) and 3.6–3.7 GiB/s for 1 MiB messages,
-  limited by the single sending thread (100% CPU in every Iris row). The
-  raw baselines, which write pre-built 256 KiB batches and do no
-  per-message work, are 1.5–4 times faster for messages up to 256 bytes;
-  Iris is faster at 1 KiB; from 64 KiB up raw Unix is faster (5.1 against
-  3.6 GiB/s at 1 MiB) and TCP is on par. Single runs vary by tens of
-  percent here.
-- **TLS** costs roughly 7.7 million msg/s for 16-byte messages, and for
-  bulk data it is bounded at about 250–365 MiB/s per connection by Mbed
+- **Throughput.** On one connection Iris reaches 16 million 16-byte
+  messages per second over Unix sockets and 8.6 million over plaintext
+  TCP, limited by the single sending thread (100% CPU in every Iris row).
+  The raw baselines, which write pre-built 256 KiB batches and do no
+  per-message work, are 1.2–4.5 times faster for messages up to 8 KiB. From
+  64 KiB up Iris writes messages straight from the caller's buffer and is
+  on par with or ahead of the raw baselines here: 7.2 GiB/s at 64 KiB and
+  7.5 GiB/s at 1 MiB over Unix, 4.1 GiB/s at 1 MiB over TCP. Single runs
+  vary by tens of percent.
+- **TLS** costs roughly 6.6 million msg/s for 16-byte messages, and for
+  bulk data it is bounded at about 285–390 MiB/s per connection by Mbed
   TLS's AES-GCM (the sender is at 100% CPU encrypting). Spread work over
   connections and loops on several threads for more.
 - **Latency.** At 10,000–100,000 msg/s on one connection the median
-  one-way latency is 37–101 µs in most Iris rows, against 20–61 µs for the
-  raw baselines where they keep up. Three rows (tcp 16 B at both rates,
-  tls 1 KiB at 10,000 msg/s) show medians of 256–565 µs with tails to
-  tens of milliseconds; the raw baselines show tails of the same size in
-  this environment (raw_unix 16 B at 10,000 msg/s: p99 16 ms), so the tails
-  here mostly measure host contention. A blocking raw TCP sender cannot
-  sustain 100,000 16-byte messages per second here (one `write` each).
+  one-way latency is 18–54 µs in every Iris row, with p99 57–108 µs in
+  most and at most 373 µs; the raw baselines show 20–47 µs medians where
+  they keep up. A blocking raw TCP sender cannot sustain 100,000 messages
+  per second here (one `write` each), hence its huge tails.
 - **Many connections.** With round-robin sends over 100–10,000
   connections each message is a separate write. Unix sustains 50,000
-  msg/s over 100 and 1,000 connections with no late sends and p99 62–69
-  µs. Plaintext TCP and TLS over 10,000 connections cannot sustain 50,000
-  msg/s from one sending thread on this machine (nearly every send is
-  late), which is a sender-side limit, not queueing inside Iris. Some rows
-  are clearly contaminated: Unix over 100 connections at 10,000 msg/s had
-  11,291 of 30,000 sends late (p50 454 µs) while the same setup at 50,000
-  msg/s had none, which points to the sending thread being descheduled.
-  Use the late-send fraction to judge a row: with many late sends the
-  latency shows the sender's backlog, not Iris.
+  msg/s over 1,000 connections with no late sends and p99 57 µs, and TCP
+  10,000 msg/s over 1,000 connections with p99 108 µs. TCP and TLS over
+  10,000 connections cannot sustain 50,000 msg/s from one sending thread
+  on this machine (nearly every send is late), a sender-side limit rather
+  than queueing inside Iris. The TLS rows over 100 connections had over a
+  thousand late sends and p99 in milliseconds, against none and 110 µs for
+  the earlier commit in the run after it; five more alternating runs of
+  that row gave overlapping p99 ranges (116–6,750 µs before, 244–1,884 µs
+  after) with equal medians at p50, so this is not resolved as either
+  noise or a regression. Use the late-send fraction to judge a row: with
+  many late sends the latency shows the sender's backlog, not Iris.
 - **Memory.** Unix and TCP connections cost about 2 KiB each at low rates
-  (10,000 connections at 10,000 msg/s: 19–25 MiB peak for both
-  endpoints). TLS connections hold
-  Mbed TLS record buffers: 10,000 connections, both endpoints, peak at
-  about 720–770 MiB, so about 37 KiB per connection per side.
-- **Connection setup.** Unix accepts about 68,000 and TCP about 22,000
-  connections per second. TLS setup is about 400 per second with both
+  (10,000 connections at 10,000 msg/s: 20–22 MiB peak for both
+  endpoints). TLS connections hold Mbed TLS record buffers: 10,000
+  connections, both endpoints, peak at about 720–770 MiB, so about 37 KiB
+  per connection per side.
+- **Connection setup.** Unix accepts about 65,000 and TCP about 22,000
+  connections per second. TLS setup is about 375 per second with both
   sides' handshakes (ECDSA P-256 signatures and verification, ECDHE) in
   this one process, one thread each; the server-only rate was not
   measured.

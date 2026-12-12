@@ -129,22 +129,24 @@ commits have not been pushed.
 
 - Linux only (epoll, `SO_PEERCRED`, `/proc`).
 - Mbed TLS 3.6 has no TLS 1.3 KeyUpdate: a TLS connection closes with code
-  `rekey` after 2³⁴ cipher blocks (256 GiB) in one direction and the
-  application reconnects.
-- TLS bulk throughput is bounded by Mbed TLS's AES-GCM (about 250–365 MiB/s
+  `rekey` after 2³⁴ cipher blocks (256 GiB) in either direction and the
+  application reconnects. A peer that sends KeyUpdate is disconnected.
+- TLS bulk throughput is bounded by Mbed TLS's AES-GCM (about 250–390 MiB/s
   per connection on the benchmark machine), well below the kernel's TCP
   throughput.
 - Each TLS connection holds Mbed TLS record buffers (about 37–39 KiB per side).
-- No per-source limit on connections in handshake: one unauthenticated
-  host can occupy every handshake slot until the handshake timeout.
+- Handshakes are limited per source address (IPv6 per /64). Clients behind
+  one NAT share that limit, and an attacker with many addresses is held
+  back only by the global `max_handshakes`.
 - `send` copies the message unless it is at least 16 KiB and the plaintext
   socket is idle; TLS always copies, and there is no zero-copy send that
   borrows the caller's buffer past the call.
 - Deadlines are checked by a periodic sweep and can fire up to one sweep
   interval (100 ms by default) late.
-- A paused connection is exempt from the idle timeout, so if its peer dies
-  silently while it is paused, that is noticed only after it is resumed
-  (or by TCP keepalive on TCP).
+- A paused connection whose peer vanishes without a FIN or RST is noticed
+  only by TCP keepalive (TCP) or after it is resumed.
+- Send queues grow by doubling, so buffer capacity can reach about twice
+  the queued bytes that `max_send_queue_bytes` counts.
 - Unix listeners leave a small `<name>.lock` file behind by design.
 - Delivery guarantees hold within one connection. Across reconnects,
   messages above `acknowledged` have an unknown fate; applications needing
