@@ -31,6 +31,10 @@ pub const Options = struct {
     max_connections: u32 = 16384,
     /// Accepted connections still in TLS handshake or preface exchange.
     max_handshakes: u32 = 1024,
+    /// Of those, accepted over TCP from one source: an IPv4 address or an
+    /// IPv6 /64 (IPv4-mapped addresses count as IPv4). Connections over the
+    /// limit are closed at once. Raise it for many clients behind one NAT.
+    max_handshakes_per_source: u32 = 64,
     /// Events `next` returns per `poll`, bounding the work one iteration
     /// does before timers and new readiness are looked at again.
     max_events_per_poll: u32 = 4096,
@@ -52,6 +56,13 @@ pub const Options = struct {
     /// exchange and signature work, so this bounds how long a burst of new
     /// connections can delay traffic on open ones.
     handshakes_per_poll: u32 = 16,
+
+    fn validate(o: Options) error{InvalidOptions}!void {
+        for ([_]u32{ o.max_connections, o.max_handshakes, o.max_handshakes_per_source, o.max_events_per_poll, o.buffer_size, o.sweep_interval_ms, o.accept_batch, o.handshakes_per_poll }) |v| {
+            if (v == 0) return error.InvalidOptions;
+        }
+        if (o.max_send_queue_bytes == 0 or o.max_receive_buffer_bytes < o.buffer_size) return error.InvalidOptions;
+    }
 };
 
 pub const ConnOptions = struct {
@@ -231,9 +242,11 @@ pub const Stats = extern struct {
     buffer_bytes: u64 = 0,
     polls: u64 = 0,
     wakeups: u64 = 0,
+    /// Accepted connections closed by `max_handshakes_per_source`.
+    source_limited: u64 = 0,
 };
 
-pub const InitError = error{ OutOfMemory, SystemResources };
+pub const InitError = error{ InvalidOptions, OutOfMemory, SystemResources };
 
 const State = enum { connecting, handshake, preface, open, closing, closed };
 const Transport = enum { unix, tcp };
@@ -286,6 +299,8 @@ const Connection = struct {
     session: ?*tls.Session = null,
     cred: sys.ucred = undefined,
     address: ?IpAddress = null,
+    /// Counted in `Loop.sources` while handshaking.
+    source: ?Source = null,
 
     rx: Buffer = .{},
     tx: Buffer = .{},
@@ -360,6 +375,39 @@ const ListenerState = struct {
     retry_at: i64 = 0,
 };
 
+/// Where a TCP connection comes from, for per-source limits: an IPv4
+/// address in IPv4-mapped form, or an IPv6 /64.
+const Source = [16]u8;
+
+fn sourceOf(address: IpAddress) Source {
+    var key: Source = @splat(0);
+    switch (address) {
+        .ip4 => |a| {
+            key[10] = 0xff;
+            key[11] = 0xff;
+            key[12..].* = a.bytes;
+        },
+        .ip6 => |a| {
+            const mapped = std.mem.allEqual(u8, a.bytes[0..10], 0) and a.bytes[10] == 0xff and a.bytes[11] == 0xff;
+            if (mapped) key = a.bytes else key[0..8].* = a.bytes[0..8].*;
+        },
+    }
+    return key;
+}
+
+/// Seeded per loop, so peers cannot choose addresses that collide.
+const SourceContext = struct {
+    seed: u64,
+
+    pub fn hash(ctx: SourceContext, key: Source) u64 {
+        return std.hash.Wyhash.hash(ctx.seed, &key);
+    }
+
+    pub fn eql(_: SourceContext, a: Source, b: Source) bool {
+        return std.mem.eql(u8, &a, &b);
+    }
+};
+
 const Slot = struct {
     gen: u32,
     ptr: union(enum) { free, conn: *Connection, listener: *ListenerState },
@@ -413,12 +461,18 @@ next_sweep: i64 = std.math.maxInt(i64),
 /// Next slot of the sweep pass in progress.
 sweep_cursor: ?usize = null,
 handshaking: u32 = 0,
+/// Handshaking TCP connections per source.
+sources: std.HashMapUnmanaged(Source, u32, SourceContext, std.hash_map.default_max_load_percentage) = .empty,
+source_ctx: SourceContext,
 connections: u32 = 0,
 rx_bytes: usize = 0,
 listeners_paused: bool = false,
 stats: Stats = .{},
 
 pub fn init(gpa: Allocator, options: Options) InitError!*Loop {
+    try options.validate();
+    var seed: [8]u8 = undefined;
+    if (!sys.getrandom(&seed)) return error.SystemResources;
     const epfd = switch (sys.epollCreate()) {
         .ok => |fd| fd,
         .err => return error.SystemResources,
@@ -440,6 +494,7 @@ pub fn init(gpa: Allocator, options: Options) InitError!*Loop {
         .epfd = epfd,
         .wakefd = wakefd,
         .pool = try .init(gpa, @max(options.buffer_size, frame.preface_len + frame.header_len + 64), options.pooled_buffers),
+        .source_ctx = .{ .seed = std.mem.readInt(u64, &seed, .little) },
         .now = sys.now(),
     };
     errdefer loop.pool.deinit();
@@ -458,6 +513,7 @@ pub fn deinit(loop: *Loop) void {
     loop.slots.deinit(loop.gpa);
     loop.free_slots.deinit(loop.gpa);
     loop.events.deinit(loop.gpa);
+    loop.sources.deinit(loop.gpa);
     loop.pool.deinit();
     sys.close(loop.wakefd);
     sys.close(loop.epfd);
@@ -557,7 +613,7 @@ pub const ListenError = error{
 } || unix.BindError;
 
 pub fn listen(loop: *Loop, options: ListenOptions) ListenError!Listener {
-    try options.conn.validate();
+    try loop.validateConn(options.conn);
     var bound: ?unix.Bound = null;
     errdefer if (bound) |*b| b.deinit();
     var transport: Transport = undefined;
@@ -621,6 +677,12 @@ pub fn listen(loop: *Loop, options: ListenOptions) ListenError!Listener {
     if (options.security == .tls) _ = options.security.tls.acquire();
     bound = null;
     return @fromBackingInt(@intCast(l.handle));
+}
+
+fn validateConn(loop: *const Loop, o: ConnOptions) error{InvalidOptions}!void {
+    try o.validate();
+    // A largest message must fit in the receive budget.
+    if (frame.header_len + @as(usize, o.max_message) > loop.options.max_receive_buffer_bytes) return error.InvalidOptions;
 }
 
 fn checkTcpSecurity(security: Security, role: tls.Role) error{InvalidOptions}!void {
@@ -803,6 +865,14 @@ fn setupAccepted(loop: *Loop, l: *ListenerState, fd_: sys.fd_t, address: ?IpAddr
             return;
         }
     }
+    const source: ?Source = if (address) |a| sourceOf(a) else null;
+    if (source) |key| {
+        if ((loop.sources.getContext(key, loop.source_ctx) orelse 0) >= loop.options.max_handshakes_per_source) {
+            sys.close(fd_);
+            loop.stats.source_limited += 1;
+            return;
+        }
+    }
     const c = loop.create(fd_, l.transport, l.opts, @fromBackingInt(@intCast(l.handle)), 0) catch {
         sys.close(fd_);
         loop.stats.rejected += 1;
@@ -811,6 +881,16 @@ fn setupAccepted(loop: *Loop, l: *ListenerState, fd_: sys.fd_t, address: ?IpAddr
     c.cred = cred;
     c.address = address;
     loop.handshaking += 1;
+    if (source) |key| {
+        const entry = loop.sources.getOrPutContext(loop.gpa, key, loop.source_ctx) catch {
+            loop.destroy(c);
+            loop.stats.rejected += 1;
+            return;
+        };
+        if (!entry.found_existing) entry.value_ptr.* = 0;
+        entry.value_ptr.* += 1;
+        c.source = key;
+    }
     loop.startSession(c, l.security) catch {
         loop.destroy(c);
         loop.stats.rejected += 1;
@@ -838,7 +918,7 @@ pub const ConnectError = error{
 /// Starts a connection. The result is reported by an `opened` or `closed`
 /// event; sends are refused until `opened`.
 pub fn connect(loop: *Loop, options: ConnectOptions) ConnectError!Conn {
-    try options.conn.validate();
+    try loop.validateConn(options.conn);
     if (loop.connections >= loop.options.max_connections) return error.TooManyConnections;
     var transport: Transport = undefined;
     var address: ?IpAddress = null;
@@ -1012,7 +1092,7 @@ fn queuePreface(loop: *Loop, c: *Connection) Allocator.Error!void {
 fn destroy(loop: *Loop, c: *Connection) void {
     if (c.state != .closed) {
         sys.close(c.fd);
-        if (c.state != .open and c.state != .closing and c.listener != null) loop.handshaking -= 1;
+        if (c.state != .open and c.state != .closing and c.listener != null) loop.endHandshake(c);
     }
     if (c.session) |s| {
         s.deinit();
@@ -1039,6 +1119,16 @@ fn destroy(loop: *Loop, c: *Connection) void {
     loop.gpa.destroy(c);
     if (rx_size != 0) loop.wakeStarved();
     if (loop.listeners_paused) loop.resumeListeners();
+}
+
+/// Ends an accepted connection's handshake accounting.
+fn endHandshake(loop: *Loop, c: *Connection) void {
+    loop.handshaking -= 1;
+    const key = c.source orelse return;
+    c.source = null;
+    const n = loop.sources.getPtrContext(key, loop.source_ctx).?;
+    n.* -= 1;
+    if (n.* == 0) _ = loop.sources.removeContext(key, loop.source_ctx);
 }
 
 /// Re-arms listeners paused at the connection limit or after accept
@@ -1071,7 +1161,7 @@ fn fail(loop: *Loop, c: *Connection, reason: CloseReason) void {
         .handshake_timeout, .idle_timeout, .frame_timeout, .write_timeout, .drain_timeout => loop.stats.timeouts += 1,
         else => {},
     }
-    if (c.state != .open and c.state != .closing and c.listener != null) loop.handshaking -= 1;
+    if (c.state != .open and c.state != .closing and c.listener != null) loop.endHandshake(c);
     const was_opened = c.state == .open or c.state == .closing;
     sys.close(c.fd);
     c.state = .closed;
@@ -1456,7 +1546,7 @@ fn pump(loop: *Loop, c: *Connection) ?Event {
             c.peer_max = @min(remote.max_message, frame.max_payload);
             c.state = .open;
             if (c.listener != null) {
-                loop.handshaking -= 1;
+                loop.endHandshake(c);
                 if (loop.listeners_paused) loop.resumeListeners();
             }
             c.announced = true;
@@ -1906,4 +1996,14 @@ fn sweep(loop: *Loop) void {
         }
         loop.scheduleSweep(now + interval);
     }
+}
+
+test "sources group IPv4 by address and IPv6 by /64" {
+    const parse = IpAddress.parse;
+    try std.testing.expectEqual(sourceOf(try parse("192.0.2.7", 1)), sourceOf(try parse("::ffff:192.0.2.7", 2)));
+    try std.testing.expect(!std.meta.eql(sourceOf(try parse("192.0.2.7", 1)), sourceOf(try parse("192.0.2.8", 1))));
+    try std.testing.expectEqual(sourceOf(try parse("2001:db8:1:2::1", 1)), sourceOf(try parse("2001:db8:1:2:ffff::9", 1)));
+    try std.testing.expect(!std.meta.eql(sourceOf(try parse("2001:db8:1:2::1", 1)), sourceOf(try parse("2001:db8:1:3::1", 1))));
+    // Native IPv6 never shares a key with an IPv4 address.
+    try std.testing.expect(!std.meta.eql(sourceOf(try parse("::", 1)), sourceOf(try parse("0.0.0.0", 1))));
 }

@@ -352,6 +352,90 @@ test "listener pauses at the connection limit and resumes" {
     try std.testing.expectEqual(@as(usize, 3), server_conns.items.len);
 }
 
+/// A blocking TCP connection from `src` (IPv4) or from ::1 when null.
+fn connectFrom(src: ?[4]u8, port: u16) !linux.fd_t {
+    const family: u32 = if (src == null) linux.AF.INET6 else linux.AF.INET;
+    const fd: linux.fd_t = @intCast(linux.socket(family, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
+    errdefer _ = linux.close(fd);
+    const be_port = std.mem.nativeToBig(u16, port);
+    if (src) |bytes| {
+        const from: linux.sockaddr.in = .{ .port = 0, .addr = @bitCast(bytes) };
+        if (linux.errno(linux.bind(fd, @ptrCast(&from), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return error.BindFailed;
+        const to: linux.sockaddr.in = .{ .port = be_port, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+        if (linux.errno(linux.connect(fd, @ptrCast(&to), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return error.ConnectFailed;
+    } else {
+        var loopback: [16]u8 = @splat(0);
+        loopback[15] = 1;
+        const to: linux.sockaddr.in6 = .{ .port = be_port, .flowinfo = 0, .addr = loopback, .scope_id = 0 };
+        if (linux.errno(linux.connect(fd, @ptrCast(&to), @sizeOf(linux.sockaddr.in6))) != .SUCCESS) return error.ConnectFailed;
+    }
+    return fd;
+}
+
+test "handshakes are limited per source, with IPv4-mapped peers counted as IPv4" {
+    const server = try iris.Loop.init(gpa, .{ .max_handshakes_per_source = 3 });
+    defer server.deinit();
+    const l = try server.listen(.{
+        .endpoint = .{ .tcp = try std.Io.net.IpAddress.parse("::", 0) },
+        .security = .insecure_plaintext,
+        .ipv6_only = false,
+    });
+    const port = server.listenerAddress(l).?.getPort();
+
+    // Silent peers stay in the preface exchange: four from one address,
+    // then one each from two others.
+    var fds: [6]linux.fd_t = undefined;
+    for (fds[0..4]) |*fd| fd.* = try connectFrom(.{ 127, 0, 0, 2 }, port);
+    fds[4] = try connectFrom(.{ 127, 0, 0, 3 }, port);
+    fds[5] = try connectFrom(null, port);
+    defer for (fds) |fd| {
+        _ = linux.close(fd);
+    };
+    const deadline = util.now() + 3 * std.time.ns_per_s;
+    while (server.getStats().accepted < 6 and util.now() < deadline) {
+        server.poll(5);
+        while (server.next()) |_| {}
+    }
+    const s = server.getStats();
+    try std.testing.expectEqual(@as(u64, 6), s.accepted);
+    try std.testing.expectEqual(@as(u64, 1), s.source_limited);
+    try std.testing.expectEqual(@as(u64, 5), s.handshaking);
+
+    // A closed slot is available to that source again.
+    _ = linux.close(fds[0]);
+    const deadline2 = util.now() + 3 * std.time.ns_per_s;
+    while (server.getStats().handshaking > 4 and util.now() < deadline2) {
+        server.poll(5);
+        while (server.next()) |_| {}
+    }
+    fds[0] = try connectFrom(.{ 127, 0, 0, 2 }, port);
+    while (server.getStats().accepted < 7 and util.now() < deadline2) {
+        server.poll(5);
+        while (server.next()) |_| {}
+    }
+    try std.testing.expectEqual(@as(u64, 1), server.getStats().source_limited);
+}
+
+test "loop options are validated" {
+    for ([_]iris.Options{
+        .{ .max_events_per_poll = 0 },
+        .{ .handshakes_per_poll = 0 },
+        .{ .sweep_interval_ms = 0 },
+        .{ .max_handshakes_per_source = 0 },
+        .{ .max_receive_buffer_bytes = 1024 },
+    }) |o| try std.testing.expectError(error.InvalidOptions, iris.Loop.init(gpa, o));
+    const loop = try iris.Loop.init(gpa, .{ .max_receive_buffer_bytes = 64 << 10 });
+    defer loop.deinit();
+    var dir = try util.TmpDir.init();
+    defer dir.deinit();
+    var buf: [128]u8 = undefined;
+    try std.testing.expectError(error.InvalidOptions, loop.listen(.{
+        .endpoint = .{ .unix = dir.join(&buf, "v.sock") },
+        .security = .{ .unix = .{} },
+        .conn = .{ .max_message = 64 << 10 },
+    }));
+}
+
 fn fdCount() !usize {
     const fd = linux.openat(linux.AT.FDCWD, "/proc/self/fd", .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
     if (linux.errno(fd) != .SUCCESS) return error.NoProc;

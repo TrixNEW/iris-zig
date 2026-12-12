@@ -62,7 +62,9 @@ another thread through the application's own queue.
 - At most `handshakes_per_poll` TLS handshake steps run per `poll` (each
   may cost a millisecond of public-key work), so a connection burst cannot
   stall traffic on open connections. `max_handshakes` caps connections in
-  handshake; at the cap, and at `max_connections`, listeners stop accepting
+  handshake, and `max_handshakes_per_source` those from one TCP source
+  (an IPv4 address or IPv6 /64; over it they are closed at accept); at the
+  global cap, and at `max_connections`, listeners stop accepting
   until there is room. Running out of descriptors or memory in `accept`
   pauses the listener for 100 ms instead of spinning.
 - Deadlines are checked by a sweep over all connections every

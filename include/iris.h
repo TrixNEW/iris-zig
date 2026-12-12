@@ -81,7 +81,7 @@ typedef struct iris_loop_options {
     uint64_t max_send_queue_bytes;
     uint64_t max_receive_buffer_bytes;
     uint32_t handshakes_per_poll;
-    uint32_t reserved0;
+    uint32_t max_handshakes_per_source;
 } iris_loop_options;
 
 /* options may be NULL for defaults. */
@@ -109,6 +109,7 @@ typedef struct iris_stats {
     uint64_t accept_errors, auth_failures, handshake_failures, protocol_errors, timeouts;
     uint64_t messages_sent, messages_received, bytes_sent, bytes_received;
     uint64_t send_would_block, send_queue_bytes, buffer_bytes, polls, wakeups;
+    uint64_t source_limited;
 } iris_stats;
 
 /* Copies min(size, sizeof(iris_stats)) bytes of statistics. */

@@ -85,7 +85,9 @@ and summarized in [architecture.md](architecture.md). In `ConnOptions`, 0
 disables `idle_timeout_ms`, `heartbeat_ms` and `tcp_keepalive_idle_s`.
 `send_high_watermark` is at most `ConnOptions.max_send_watermark` (1 GiB),
 and keepalive and socket buffer values must fit in a C `int`; other values
-fail with `error.InvalidOptions`.
+fail with `error.InvalidOptions`. `Loop.init` rejects zero counts and
+intervals and a receive budget smaller than `buffer_size`; `listen` and
+`connect` reject a `max_message` that does not fit in the receive budget.
 
 The Zig API follows the package version in `build.zig.zon` (currently
 0.1.0) and may change between minor versions before 1.0.

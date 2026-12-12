@@ -178,6 +178,7 @@ export fn iris_loop_create(options: ?*const h.iris_loop_options, out: ?*?*h.iris
     const loop = Loop.init(gpa, .{
         .max_connections = orDefault(o.max_connections, d.max_connections),
         .max_handshakes = orDefault(o.max_handshakes, d.max_handshakes),
+        .max_handshakes_per_source = orDefault(o.max_handshakes_per_source, d.max_handshakes_per_source),
         .max_events_per_poll = orDefault(o.max_events_per_poll, d.max_events_per_poll),
         .buffer_size = orDefault(o.buffer_size, d.buffer_size),
         .pooled_buffers = orDefault(o.pooled_buffers, d.pooled_buffers),
