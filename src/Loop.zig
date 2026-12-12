@@ -1800,8 +1800,22 @@ fn received(loop: *Loop, c: *Connection, n: usize) Fill {
     c.rx.tail += @intCast(n);
     c.last_rx = loop.now;
     loop.stats.bytes_received += n;
-    if (c.session) |s| if (s.needsRekey() and c.state == .open) loop.startClose(c, .rekey);
+    if (c.session) |s| if (!loop.checkKey(c, s)) return .failed;
     return .progress;
+}
+
+/// Starts a graceful close once a TLS key nears its usage limit, and fails
+/// the connection if it is used past the limit. Returns false if failed.
+fn checkKey(loop: *Loop, c: *Connection, s: *tls.Session) bool {
+    switch (s.keyUsage()) {
+        .ok => {},
+        .rekey => if (c.state == .open) loop.startClose(c, .rekey),
+        .exhausted => {
+            loop.fail(c, .protocol_error);
+            return false;
+        },
+    }
+    return true;
 }
 
 fn transportReason(e: linux.E) CloseReason {
@@ -1909,7 +1923,7 @@ fn write(loop: *Loop, c: *Connection) ?u32 {
         switch (r) {
             .n => |n| {
                 c.tls_inflight = 0;
-                if (s.needsRekey() and c.state == .open) loop.startClose(c, .rekey);
+                if (!loop.checkKey(c, s)) return null;
                 return @intCast(n);
             },
             .wait => {

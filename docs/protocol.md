@@ -121,11 +121,17 @@ Unknown codes are passed to the application unchanged.
 
 ### TLS encryption limit
 
-The TLS stack used (Mbed TLS 3.6) does not implement TLS 1.3 KeyUpdate. To
-stay far inside AES-GCM's usage limits, a connection closes gracefully with
-code `rekey` after a configurable number of cipher blocks in either
-direction (default 2³⁴ blocks, 256 GiB). Applications reconnect; messages
-are accounted as with any other close.
+The TLS stack used (Mbed TLS 3.6) does not implement TLS 1.3 KeyUpdate: an
+implementation never sends one, and a peer that sends one is disconnected
+(checked against OpenSSL 3.0 `s_client`, both `k` and `K`). To stay inside
+AES-GCM's usage limits, a connection closes gracefully with code `rekey`
+once either direction's key has protected a configurable number of 16-byte
+blocks plus one per record (default and maximum 2³⁴, about 256 GiB, 70% of
+the RFC 8446 §5.5 limit of 2²⁴·⁵ full records). Incoming use is counted
+from the ciphertext record lengths, so padding and empty records count.
+A key used past the RFC limit (a peer that keeps sending through the
+graceful close) closes the connection at once. Applications reconnect;
+messages are accounted as with any other close.
 
 ## Compatibility
 

@@ -234,6 +234,13 @@ test "context rejects empty authorization and bad PEM" {
         .cert_pem = pki.server.cert,
         .key_pem = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
         .authorization = .{ .any_verified = true },
+    }));    for ([_]u64{ 0, iris.tls.max_rekey_blocks + 1 }) |blocks| try std.testing.expectError(error.InvalidOptions, iris.tls.Context.create(gpa, .{
+        .role = .server,
+        .ca_pem = pki.ca.pem.cert,
+        .cert_pem = pki.server.cert,
+        .key_pem = pki.server.key,
+        .authorization = .{ .any_verified = true },
+        .rekey_blocks = blocks,
     }));
 }
 

@@ -56,13 +56,23 @@ pub const Options = struct {
     /// Client only: the name the server certificate must carry as a DNS
     /// subject alternative name. Null leaves name checks to `authorization`.
     server_name: ?[]const u8 = null,
-    /// Close a connection after encrypting or decrypting this many 16-byte
-    /// blocks in one direction. Mbed TLS 3.6 cannot update TLS 1.3 traffic
-    /// keys, and RFC 8446 section 5.5 bounds AES-GCM use per key.
-    rekey_blocks: u64 = 1 << 34,
+    /// Close a connection gracefully once either direction's key has
+    /// protected this many 16-byte blocks (plus one per record), at most
+    /// `max_rekey_blocks`. Mbed TLS 3.6 cannot update TLS 1.3 traffic keys,
+    /// and RFC 8446 section 5.5 bounds AES-GCM use per key.
+    rekey_blocks: u64 = max_rekey_blocks,
 };
 
+/// RFC 8446 section 5.5: 2^24.5 full-size AES-GCM records per key, in the
+/// units counted here (1026 per full record). A connection still using a
+/// key past this is closed at once.
+pub const key_limit_blocks: u64 = 23_726_566 * 1026;
+/// About 70% of `key_limit_blocks`, leaving room to close gracefully.
+pub const max_rekey_blocks: u64 = 1 << 34;
+
 pub const InitError = error{
+    /// `rekey_blocks` is 0 or above `max_rekey_blocks`.
+    InvalidOptions,
     OutOfMemory,
     InvalidCertificate,
     InvalidKey,
@@ -91,6 +101,7 @@ pub const Context = struct {
 
     pub fn create(gpa: std.mem.Allocator, options: Options) InitError!*Context {
         if (options.authorization.isEmpty()) return error.NoAuthorizationRule;
+        if (options.rekey_blocks == 0 or options.rekey_blocks > max_rekey_blocks) return error.InvalidOptions;
         if (c.psa_crypto_init() != c.PSA_SUCCESS) return error.CryptoInit;
 
         const ctx = try gpa.create(Context);
@@ -253,8 +264,14 @@ pub const Session = struct {
     /// Errno or end of stream seen by the BIO, for diagnostics.
     transport_errno: linux.E = .SUCCESS,
     eof: bool = false,
+    /// Blocks plus records protected by each direction's key.
     blocks_out: u64 = 0,
     blocks_in: u64 = 0,
+    /// Framing of the incoming record in progress: header bytes seen, the
+    /// length field so far, and body bytes still to come.
+    rec_header: u8 = 0,
+    rec_len: u16 = 0,
+    rec_left: u16 = 0,
     peer: Peer = std.mem.zeroes(Peer),
 
     pub fn init(s: *Session, ctx: *Context, fd: sys.fd_t) error{OutOfMemory}!void {
@@ -286,10 +303,7 @@ pub const Session = struct {
     /// Reads plaintext. Returns 0 with `want_*` status when nothing is ready.
     pub fn read(s: *Session, buf: []u8) Error!union(enum) { n: usize, wait: Status } {
         const rc = c.mbedtls_ssl_read(&s.ssl, buf.ptr, buf.len);
-        if (rc > 0) {
-            s.blocks_in += blocks(@intCast(rc));
-            return .{ .n = @intCast(rc) };
-        }
+        if (rc > 0) return .{ .n = @intCast(rc) };
         if (rc == 0 or rc == c.MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return error.Closed;
         return .{ .wait = try s.status(rc) };
     }
@@ -316,8 +330,13 @@ pub const Session = struct {
         return c.mbedtls_ssl_check_pending(&s.ssl) != 0;
     }
 
-    pub fn needsRekey(s: *const Session) bool {
-        return s.blocks_out >= s.ctx.rekey_blocks or s.blocks_in >= s.ctx.rekey_blocks;
+    pub const KeyUsage = enum { ok, rekey, exhausted };
+
+    pub fn keyUsage(s: *const Session) KeyUsage {
+        const n = @max(s.blocks_out, s.blocks_in);
+        if (n >= key_limit_blocks) return .exhausted;
+        if (n >= s.ctx.rekey_blocks) return .rekey;
+        return .ok;
     }
 
     fn status(s: *Session, rc: c_int) Error!Status {
@@ -330,10 +349,36 @@ pub const Session = struct {
         };
     }
 
-    /// AES-GCM blocks one record of `n` plaintext bytes costs, with the
-    /// tag and content-type byte rounded up.
+    /// What one record of `n` plaintext bytes costs its key: its blocks
+    /// with the content-type byte, plus one for the record.
     fn blocks(n: usize) u64 {
         return n / 16 + 2;
+    }
+
+    /// Counts the records arriving on the wire. A record of C ciphertext
+    /// bytes (the inner plaintext and its 16-byte tag) costs the peer's key
+    /// ceil(C / 16): its blocks plus one. Counting ciphertext rather than
+    /// decrypted plaintext includes padding and empty records.
+    fn countIn(s: *Session, bytes: []const u8) void {
+        var i: usize = 0;
+        while (i < bytes.len) {
+            if (s.rec_left > 0) {
+                const n: u16 = @intCast(@min(s.rec_left, bytes.len - i));
+                s.rec_left -= n;
+                i += n;
+                continue;
+            }
+            // Header: type, version (2), length (2).
+            if (s.rec_header >= 3) s.rec_len = s.rec_len << 8 | bytes[i];
+            s.rec_header += 1;
+            i += 1;
+            if (s.rec_header == 5) {
+                s.blocks_in += (@as(u64, s.rec_len) + 15) / 16;
+                s.rec_left = s.rec_len;
+                s.rec_header = 0;
+                s.rec_len = 0;
+            }
+        }
     }
 
     fn bioSend(ptr: ?*anyopaque, buf: [*c]const u8, len: usize) callconv(.c) c_int {
@@ -356,7 +401,10 @@ pub const Session = struct {
             .ok => |n| if (n == 0) blk: {
                 s.eof = true;
                 break :blk bio_recv_failed;
-            } else @intCast(n),
+            } else blk: {
+                s.countIn(buf[0..n]);
+                break :blk @intCast(n);
+            },
             .err => |e| if (e == .AGAIN) c.MBEDTLS_ERR_SSL_WANT_READ else blk: {
                 s.transport_errno = e;
                 break :blk bio_recv_failed;
@@ -383,3 +431,20 @@ fn externalRandom(
 }
 
 pub const devcert = @import("tls/devcert.zig");
+
+test "incoming key usage is counted from record framing, however it is split" {
+    var s: Session = .{ .ssl = undefined, .ctx = undefined, .fd = -1 };
+    // Two records: 17 bytes (an empty inner plaintext of 1 byte and the
+    // tag: 2 units) and 16401 bytes (16385 inner bytes: 1025 blocks + 1).
+    var wire: [5 + 17 + 5 + 16401]u8 = @splat(0);
+    wire[0..5].* = .{ 23, 3, 3, 0, 17 };
+    wire[22..27].* = .{ 23, 3, 3, 0x40, 0x11 };
+    for ([_]usize{ 1, 3, 7, wire.len }) |step| {
+        s.blocks_in = 0;
+        var i: usize = 0;
+        while (i < wire.len) : (i += step) s.countIn(wire[i..@min(wire.len, i + step)]);
+        try std.testing.expectEqual(@as(u64, 2 + 1026), s.blocks_in);
+        try std.testing.expectEqual(@as(u16, 0), s.rec_left);
+        try std.testing.expectEqual(@as(u8, 0), s.rec_header);
+    }
+}

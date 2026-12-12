@@ -189,7 +189,7 @@ typedef struct iris_tls_options {
      * loops on different threads share this context. */
     bool (*authorize)(void *ctx, const iris_tls_peer *peer);
     void *authorize_ctx;
-    /* Close after this many cipher blocks per direction; 0 = 2^34. */
+    /* Close after this many cipher blocks per direction; 0 = 2^34, the most. */
     uint64_t rekey_blocks;
 } iris_tls_options;
 

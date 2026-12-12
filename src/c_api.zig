@@ -268,7 +268,7 @@ fn tlsCreate(o: h.iris_tls_options) !*iris.tls.Context {
             .callback = @ptrCast(o.authorize),
             .callback_ctx = o.authorize_ctx,
         },
-        .rekey_blocks = orDefault(o.rekey_blocks, @as(u64, 1 << 34)),
+        .rekey_blocks = orDefault(o.rekey_blocks, iris.tls.max_rekey_blocks),
     });
 }
 
