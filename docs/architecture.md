@@ -151,8 +151,8 @@ Each connection has a send queue with a high and a low watermark
   read no further than the frame in progress, so buffers are handed over
   at frame boundaries instead of being held by busy peers. If waiting
   connections hold all receive memory (so none would ever be released),
-  the first is let through anyway: the budget can be exceeded by one
-  buffer rather than deadlock.
+  the first waiter already holding a buffer may grow it to finish its
+  frame. This can exceed the budget by one buffer.
 - `setPaused(conn, true)` stops delivering (and therefore reading) a
   connection's messages, letting TCP flow control push back on its peer.
   The idle and frame timeouts do not apply while a connection is paused or

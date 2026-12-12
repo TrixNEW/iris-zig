@@ -1363,6 +1363,7 @@ pub fn setPaused(loop: *Loop, handle: Conn, paused: bool) void {
     c.paused = paused;
     if (paused) {
         loop.ready.remove(c);
+        loop.releaseRx(c);
         // A paused connection does not read, so it gives up its place in
         // the queue for receive memory.
         if (c.starved.linked or c.rx_reserved != 0) {
@@ -1547,12 +1548,16 @@ fn dropRxClaims(loop: *Loop, c: *Connection) void {
 /// while the next one's need fits, and sets that memory aside for it. Only
 /// connections that can proceed are woken.
 fn wakeStarved(loop: *Loop) void {
-    while (loop.starved.head) |c| {
-        // When starved connections hold all receive memory, nothing will be
-        // released for them: let the first exceed the budget, by at most
-        // one buffer, so receiving cannot deadlock.
-        const stuck = loop.rx_bytes == loop.rx_starved and loop.rx_reserved == 0;
-        if (!stuck and loop.rx_bytes + loop.rx_reserved + c.rx_need > loop.options.max_receive_buffer_bytes) return;
+    while (loop.starved.head) |first| {
+        var c = first;
+        if (loop.rx_bytes + loop.rx_reserved + c.rx_need > loop.options.max_receive_buffer_bytes) {
+            if (loop.rx_bytes != loop.rx_starved or loop.rx_reserved != 0) return;
+            // Break a deadlock by finishing an existing frame. Starting
+            // more headers here could put every waiter over budget.
+            if (loop.rx_starved != 0) {
+                while (c.rx.mem.len == 0) c = c.starved.next.?;
+            }
+        }
         loop.unstarve(c);
         c.rx_reserved = c.rx_need;
         loop.rx_reserved += c.rx_need;
@@ -1700,7 +1705,7 @@ fn pump(loop: *Loop, c: *Connection) ?Event {
             loop.stats.opened += 1;
             loop.pushEvent(.{ .opened = .{ .conn = @fromBackingInt(@intCast(c.handle)), .listener = c.listener, .user = c.user } });
             // Frames may already be buffered; they follow the opened event.
-            if (!c.paused) loop.ready.push(c);
+            if (c.paused) loop.releaseRx(c) else loop.ready.push(c);
             return null;
         },
         .open, .closing => return if (c.paused) null else loop.frames(c),
@@ -2244,10 +2249,12 @@ test "receiving cannot deadlock when starved connections hold all the memory" {
     defer loop.deinit();
     var pool_mem: [2][16 << 10]u8 = undefined;
     var conns: [2]Connection = @splat(testConn());
+    var fresh = testConn();
+    loop.rx_bytes = 32 << 10;
+    try std.testing.expect(!loop.admitRx(&fresh, 16 << 10));
     // Each holds a full pooled buffer and needs 48 KiB more for its frame.
     for (&conns, &pool_mem) |*x, *m| {
         x.rx.mem = m;
-        loop.rx_bytes += m.len;
         try std.testing.expect(!loop.admitRx(x, 48 << 10));
     }
     try std.testing.expectEqual(loop.rx_bytes, loop.rx_starved);
@@ -2255,9 +2262,10 @@ test "receiving cannot deadlock when starved connections hold all the memory" {
     // second waits for it.
     loop.wakeStarved();
     try std.testing.expect(loop.ready.head == &conns[0] and loop.ready.tail == &conns[0]);
-    try std.testing.expect(loop.starved.head == &conns[1]);
+    try std.testing.expect(loop.starved.head == &fresh and loop.starved.tail == &conns[1]);
     try std.testing.expect(loop.admitRx(&conns[0], 48 << 10));
     _ = loop.ready.pop();
+    loop.dropRxClaims(&fresh);
     for (&conns) |*x| {
         loop.dropRxClaims(x);
         loop.rx_bytes -= x.rx.mem.len;

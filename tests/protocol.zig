@@ -403,6 +403,24 @@ test "a peer whose input never runs out still hits its deadlines" {
     try std.testing.expectEqual(@as(?iris.CloseReason, .drain_timeout), f.lastClose());
 }
 
+test "pausing on open releases an empty preface buffer" {
+    const f = try Fixture.init(.{ .buffer_size = 4096, .max_receive_buffer_bytes = 4096 }, .{ .max_message = 4000 });
+    defer f.deinit();
+    const r = try Raw.connectUnix(f.path);
+    defer r.deinit();
+    try r.preface(f.loop);
+    const deadline = util.now() + 3 * std.time.ns_per_s;
+    while (util.now() < deadline) {
+        f.loop.poll(10);
+        if (f.loop.next()) |ev| {
+            f.loop.setPaused(ev.opened.conn, true);
+            try std.testing.expectEqual(@as(u64, 0), f.loop.getStats().buffer_bytes);
+            return;
+        }
+    }
+    return error.Timeout;
+}
+
 test "a frame cut short by pausing does not time out" {
     const f = try Fixture.init(.{ .sweep_interval_ms = 10 }, .{ .frame_timeout_ms = 100 });
     defer f.deinit();
