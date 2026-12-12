@@ -370,3 +370,22 @@ test "input that arrived during a stall is read before deadlines are judged" {
     while (f.lastClose() == null and util.now() < deadline) Raw.drive(f.loop);
     try std.testing.expectEqual(@as(?iris.CloseReason, .local), f.lastClose());
 }
+
+test "a peer whose input never runs out still hits its deadlines" {
+    const f = try Fixture.init(.{ .max_events_per_poll = 1, .sweep_interval_ms = 10 }, .{ .drain_timeout_ms = 50 });
+    defer f.deinit();
+    echo = false;
+    const r = try f.open();
+    defer r.deinit();
+    while (seen.opened.items.len == 0) Raw.drive(f.loop);
+    f.loop.close(seen.opened.items[0], .graceful);
+    // Keep the socket full of empty messages, never a CLOSE, so there is
+    // always unread input at every sweep.
+    const flood: [16 << 10]u8 = @bitCast(@as([4 << 10][4]u8, @splat(.{ 0, 0, 0, 0 })));
+    const deadline = util.now() + 3 * std.time.ns_per_s;
+    while (f.lastClose() == null and util.now() < deadline) {
+        _ = std.os.linux.sendto(r.fd, &flood, flood.len, std.os.linux.MSG.NOSIGNAL, null, 0);
+        Raw.drive(f.loop);
+    }
+    try std.testing.expectEqual(@as(?iris.CloseReason, .drain_timeout), f.lastClose());
+}

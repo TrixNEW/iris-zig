@@ -310,6 +310,8 @@ const Connection = struct {
     blocked_by_loop: bool = false,
     /// A `writable` event is queued and not yet returned by `next`.
     writable_queued: bool = false,
+    /// The last sweep postponed this connection's deadlines.
+    deadline_deferred: bool = false,
     ping_out: bool = false,
     pong: ?[frame.ping_len]u8 = null,
     close_queued: bool = false,
@@ -1322,8 +1324,10 @@ fn releaseRx(loop: *Loop, c: *Connection) void {
     loop.wakeStarved();
 }
 
-/// Lets connections waiting for receive memory try again.
+/// Lets connections waiting for receive memory try again, once there is
+/// room for at least one more buffer.
 fn wakeStarved(loop: *Loop) void {
+    if (loop.rx_bytes + loop.pool.chunk > loop.options.max_receive_buffer_bytes) return;
     while (loop.starved.pop()) |s| loop.ready.push(s);
 }
 
@@ -1835,13 +1839,23 @@ fn sweep(loop: *Loop) void {
             .free => continue,
         };
         const ms = std.time.ns_per_ms;
+        // Arriving input cannot satisfy a write deadline, so it is never
+        // postponed.
+        if ((c.state == .open or c.state == .closing) and c.tx.len() > 0 and now - c.last_tx >= @as(i64, c.opts.write_timeout_ms) * ms) {
+            budget -|= sweep_write_cost;
+            loop.fail(c, .write_timeout);
+            continue;
+        }
         // Input that has arrived but not been read yet may be what a
         // deadline waits for, e.g. after the process was stalled: judge the
-        // connection at the next pass, once `next` has read it.
-        if (c.state != .closed and !c.paused and !c.starved.linked and (c.readable or c.ready.linked)) {
+        // connection at the next pass, once `next` has read it. Only one
+        // pass, so a peer whose input never runs out cannot evade deadlines.
+        if (!c.deadline_deferred and c.state != .closed and !c.paused and !c.starved.linked and (c.readable or c.ready.linked)) {
+            c.deadline_deferred = true;
             loop.scheduleSweep(now + interval);
             continue;
         }
+        c.deadline_deferred = false;
         switch (c.state) {
             .closed => continue,
             .connecting, .handshake, .preface => {
@@ -1860,11 +1874,6 @@ fn sweep(loop: *Loop) void {
                 if (c.partial_since != 0 and now - c.partial_since >= @as(i64, c.opts.frame_timeout_ms) * ms) {
                     budget -|= sweep_write_cost;
                     loop.fail(c, .frame_timeout);
-                    continue;
-                }
-                if (c.tx.len() > 0 and now - c.last_tx >= @as(i64, c.opts.write_timeout_ms) * ms) {
-                    budget -|= sweep_write_cost;
-                    loop.fail(c, .write_timeout);
                     continue;
                 }
                 if (c.state == .open) {

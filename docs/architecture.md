@@ -168,7 +168,10 @@ to one interval late (more if a sweep pass is spread over several polls
 with very many connections). A connection with input that has arrived but
 not yet been read is judged at the next pass instead, so a stall of the
 process (or of the application between `next` calls) does not turn input
-that is already waiting, such as the peer's CLOSE, into a timeout.
+that is already waiting, such as the peer's CLOSE, into a timeout. This
+grace lasts one pass only, so a peer that never stops sending cannot evade
+its deadlines, and it never applies to `write_timeout`, which input cannot
+satisfy.
 
 ## Observability
 

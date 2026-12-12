@@ -272,14 +272,22 @@ test "handshake bursts are spread over polls and all complete" {
     defer server.deinit();
     const client = try iris.Loop.init(gpa, .{});
     defer client.deinit();
-    const address = try listenTls(server, server_ctx);
+    // Handshake deadlines generous enough for valgrind, where 40
+    // handshakes take longer than the default 10 s.
+    const conn: iris.ConnOptions = .{ .handshake_timeout_ms = 60_000 };
+    const l = try server.listen(.{
+        .endpoint = .{ .tcp = try std.Io.net.IpAddress.parse("127.0.0.1", 0) },
+        .security = .{ .tls = server_ctx },
+        .conn = conn,
+    });
+    const address = server.listenerAddress(l).?;
 
     const n = 40;
-    for (0..n) |_| _ = try client.connect(.{ .endpoint = .{ .tcp = address }, .security = .{ .tls = client_ctx } });
+    for (0..n) |_| _ = try client.connect(.{ .endpoint = .{ .tcp = address }, .security = .{ .tls = client_ctx }, .conn = conn });
     var server_open: usize = 0;
     var client_open: usize = 0;
     var max_handshakes_per_cycle: u64 = 0;
-    const deadline = util.now() + 20 * std.time.ns_per_s;
+    const deadline = util.now() + 60 * std.time.ns_per_s;
     while (server_open < n or client_open < n) {
         if (util.now() > deadline) return error.Timeout;
         server.poll(1);

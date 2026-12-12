@@ -260,6 +260,15 @@ Two 45-minute runs on the machine above (2026-12-11):
   replacement connection was still opening: 22 (Unix) and 7,525 (TLS); they
   were never accepted and are not counted as sent. Whether this run had a
   stall like the first is unknown.
+- **Third run, 20 minutes, after bounding the deferral to one pass:
+  passed.** The deferral fix from the first run let a peer that never
+  stopped sending postpone its deadlines forever. It now lasts one sweep
+  pass and never applies to `write_timeout`. Results: 11,997,084 messages
+  (Unix 5,999,998, TLS 5,997,086; all accepted messages received), 12,000
+  connection replacements per transport, no unexpected closes. RSS stayed
+  between 15.6 and 17.8 MiB (first third 17,266 KiB, last third
+  17,289 KiB), descriptors at 415 throughout. This run did not exercise a
+  real stall.
 
 ## Not measured
 
