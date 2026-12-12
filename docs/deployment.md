@@ -16,8 +16,10 @@ directory, checked at `listen`:
 - it is a real directory (not a symlink) owned by the listening user or
   root;
 - it is not writable by group or others, unless `allow_shared_directory`
-  is set. A shared, writable directory lets other users squat the socket
-  name (denial of service), though they still cannot pass the credential
+  is set and the directory has the sticky bit (mode 1770 or 1777, like
+  /tmp), so other users cannot remove or replace the listener's files. A
+  shared, writable directory still lets them squat the socket name before
+  it is bound (denial of service), though they cannot pass the credential
   policy.
 
 The socket file gets mode 0600 by default (`mode`); connecting requires

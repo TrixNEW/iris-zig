@@ -152,7 +152,8 @@ typedef struct iris_unix_bind {
     uint32_t struct_size;
     /* Socket file mode; 0 means 0600. */
     uint32_t mode;
-    /* Non-zero allows a group- or world-writable parent directory. */
+    /* Non-zero allows a group- or world-writable parent directory; it must
+     * have the sticky bit. */
     uint32_t allow_shared_directory;
     uint32_t backlog;
 } iris_unix_bind;

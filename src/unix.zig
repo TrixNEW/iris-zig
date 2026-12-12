@@ -3,7 +3,10 @@
 //! A listener binds inside a directory it has opened and checked, through
 //! /proc/self/fd/<dir>/<name>, so swapping a path component for a symlink
 //! after the check cannot redirect the bind. A lock file next to the socket
-//! makes stale-socket cleanup safe across concurrent listener restarts.
+//! makes stale-socket cleanup safe across concurrent listener restarts. In
+//! a directory others can write to, the sticky bit is required, so the
+//! socket and lock file cannot be removed or swapped by them between a
+//! check and the unlink that follows it.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -50,8 +53,9 @@ pub const Address = struct {
 pub const BindError = error{
     InvalidPath,
     /// The directory is a symlink, not a directory, owned by another
-    /// non-root user, or writable by group/others while that is not allowed;
-    /// or something other than our own stale socket holds the name.
+    /// non-root user, or writable by group/others while that is not allowed
+    /// or without the sticky bit; the lock file is not a regular file of
+    /// ours; or something other than our own stale socket holds the name.
     UnsafePath,
     AddressInUse,
     AccessDenied,
@@ -62,9 +66,11 @@ pub const BindError = error{
 pub const BindOptions = struct {
     /// Mode of the socket file. Connecting needs write permission on it.
     mode: linux.mode_t = 0o600,
-    /// Allow a directory writable by group or others. Such a directory lets
-    /// those users squat the socket name (a denial of service), though peer
-    /// credentials still decide who gets a session.
+    /// Allow a directory writable by group or others. It must have the
+    /// sticky bit (like /tmp), so they cannot remove or replace this
+    /// listener's socket and lock file. They can still squat the name before
+    /// it is bound (a denial of service), though peer credentials decide
+    /// who gets a session.
     allow_shared_directory: bool = false,
     backlog: u32 = 1024,
 };
@@ -125,7 +131,7 @@ pub fn bindListener(path: []const u8, options: BindOptions) BindError!Bound {
     if (!linux.S.ISDIR(dir_st.mode)) return error.UnsafePath;
     if (dir_st.uid != euid and dir_st.uid != 0) return error.UnsafePath;
     const shared = dir_st.mode & 0o022 != 0;
-    if (shared and !options.allow_shared_directory) return error.UnsafePath;
+    if (shared and (!options.allow_shared_directory or dir_st.mode & linux.S.ISVTX == 0)) return error.UnsafePath;
 
     // Everything below goes through the checked directory descriptor; bind
     // has no *at form, so it uses the descriptor's /proc path.
@@ -138,12 +144,17 @@ pub fn bindListener(path: []const u8, options: BindOptions) BindError!Bound {
         .ok => |fd| fd,
         .err => |e| return switch (e) {
             .ACCES, .PERM => error.AccessDenied,
-            .LOOP => error.UnsafePath,
+            .LOOP, .ISDIR => error.UnsafePath,
             .NAMETOOLONG => error.InvalidPath,
             else => error.SystemResources,
         },
     };
     errdefer sys.close(b.lock);
+    // The lock only excludes other listeners if nobody else can replace it.
+    switch (sys.statxAt(b.lock, "", linux.AT.EMPTY_PATH)) {
+        .ok => |st| if (!linux.S.ISREG(st.mode) or st.uid != euid) return error.UnsafePath,
+        .err => return error.Unexpected,
+    }
     switch (sys.flock(b.lock, sys.LOCK_EX | sys.LOCK_NB)) {
         .SUCCESS => {},
         .AGAIN => return error.AddressInUse,

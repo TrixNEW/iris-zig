@@ -521,17 +521,26 @@ test "socket path safety" {
     try std.testing.expectError(error.UnsafePath, loop.listen(.{ .endpoint = .{ .unix = dir.join(&buf, "link/s.sock") }, .security = sec }));
     _ = linux.unlinkat(linux.AT.FDCWD, link, 0);
 
-    // A group-writable directory is refused unless allowed.
-    const shared = dir.join(&buf, "shared");
+    // A group-writable directory is refused unless allowed, and even then
+    // without the sticky bit.
+    var shared_buf: [128]u8 = undefined;
+    const shared = dir.join(&shared_buf, "shared");
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, shared, 0o700)));
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(linux.AT.FDCWD, shared, 0o770)));
     const shared_sock = dir.join(&buf, "shared/s.sock");
     try std.testing.expectError(error.UnsafePath, loop.listen(.{ .endpoint = .{ .unix = shared_sock }, .security = sec }));
+    try std.testing.expectError(error.UnsafePath, loop.listen(.{ .endpoint = .{ .unix = shared_sock }, .security = sec, .unix = .{ .allow_shared_directory = true } }));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(linux.AT.FDCWD, shared, 0o1770)));
     const sl = try loop.listen(.{ .endpoint = .{ .unix = shared_sock }, .security = sec, .unix = .{ .allow_shared_directory = true, .mode = 0o660 } });
     loop.closeListener(sl);
     _ = linux.unlinkat(linux.AT.FDCWD, dir.join(&buf, "shared/s.sock.lock"), 0);
     _ = linux.unlinkat(linux.AT.FDCWD, shared, linux.AT.REMOVEDIR);
     _ = linux.unlinkat(linux.AT.FDCWD, dir.join(&buf, "real"), linux.AT.REMOVEDIR);
+
+    // A lock file that is not a regular file is refused.
+    const fifo_lock = dir.join(&buf2, "fifo.sock.lock");
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(linux.AT.FDCWD, fifo_lock, linux.S.IFIFO | 0o600, 0)));
+    try std.testing.expectError(error.UnsafePath, loop.listen(.{ .endpoint = .{ .unix = dir.join(&buf, "fifo.sock") }, .security = sec }));
 
     // A regular file at the name is never removed.
     const file_path = dir.join(&buf, "file.sock");
