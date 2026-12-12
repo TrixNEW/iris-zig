@@ -6,6 +6,7 @@ certificates issued by the OpenSSL CLI.
 usage: interop.py <path-to-peer>
 """
 import os
+import select
 import socket
 import ssl
 import struct
@@ -150,6 +151,34 @@ def python_client_against_iris(d, port, peer_out):
     assert next(peer_out) == f"closed reason 1 received {count} acknowledged {count}", "server close line"
 
 
+def key_update(d, port, peer_out):
+    """Mbed TLS 3.6 rejects both forms of TLS 1.3 KeyUpdate."""
+    def event():
+        if not select.select([peer_out], [], [], TIMEOUT)[0]:
+            raise TimeoutError("waiting for Iris server event")
+        return peer_out.readline().strip()
+
+    args = ["openssl", "s_client", "-connect", f"127.0.0.1:{port}", "-tls1_3",
+            "-verify_hostname", "server.interop", "-verify_return_error", "-CAfile", "ca.pem",
+            "-cert", "client.pem", "-key", "client.key", "-msg"]
+    for request, command in enumerate((b"k\n", b"K\n")):
+        with tempfile.TemporaryFile() as trace, subprocess.Popen(
+            args, cwd=d, stdin=subprocess.PIPE, stdout=trace, stderr=subprocess.STDOUT
+        ) as client:
+            try:
+                client.stdin.write(PREFACE)
+                client.stdin.flush()
+                assert event() == "opened spiffe://interop/client"
+                client.stdin.write(command)
+                client.stdin.flush()
+                assert event() == "closed reason 9 received 0 acknowledged 0"
+                client.wait(TIMEOUT)
+            finally:
+                client.kill()
+            trace.seek(0)
+            assert f"KeyUpdate 18 00 00 01 0{request}".encode() in b" ".join(trace.read().split())
+
+
 def refused(d, port, ctx, what):
     try:
         with connect(ctx, port) as s:
@@ -217,6 +246,8 @@ def main():
             port = int(next(lines).split()[1])
             python_client_against_iris(d, port, lines)
             print("ok python client -> iris server")
+            key_update(d, port, proc.stdout)
+            print("ok iris server closes on peer KeyUpdate")
 
             refused(d, port, tls_context(d, False, "client", ssl.TLSVersion.TLSv1_2), "TLS 1.2 downgrade")
             refused(d, port, tls_context(d, False, None), "client without a certificate")
