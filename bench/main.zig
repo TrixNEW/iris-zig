@@ -210,7 +210,8 @@ const Env = struct {
         const env = try gpa.create(Env);
         errdefer gpa.destroy(env);
         env.* = .{ .sink = .{ .latency = latency }, .server = undefined, .client = undefined, .thread = undefined, .endpoint = undefined, .security = undefined };
-        env.server = try iris.Loop.init(gpa, .{});
+        // Every client connects from 127.0.0.1.
+        env.server = try iris.Loop.init(gpa, .{ .max_handshakes_per_source = 1024 });
         errdefer env.server.deinit();
         env.client = try iris.Loop.init(gpa, .{});
         errdefer env.client.deinit();
