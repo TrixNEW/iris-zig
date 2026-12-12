@@ -100,9 +100,9 @@ What the repository runs, and what was run while developing it:
   multi-loop listeners), C ABI test; passing in Debug, ReleaseSafe,
   ReleaseFast and with ThreadSanitizer.
 - Fuzz targets for the frame parser and a hostile peer driving a real loop
-  (checking resource invariants), without findings: the frame parser for
-  about 3 million iterations, the hostile peer for 0.3 million on the
-  final code and 1.7 million more on earlier revisions.
+  (checking resource invariants), without findings: on the final code the
+  frame parser for 4 million iterations and the hostile peer for 2
+  million, plus earlier revisions.
 - Valgrind memcheck on the integration and C ABI tests: no errors, no
   leaks.
 - Interop against an independent Python implementation of the protocol

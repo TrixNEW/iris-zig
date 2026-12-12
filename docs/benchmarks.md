@@ -189,7 +189,11 @@ Single runs are noisy (see the raw rows, whose code is identical). Repeated
 alternating runs (`--quick`, seven of each, medians) put the current code
 at 1.04× for unix 1 KiB, 1.13× for unix 8 KiB over 100 connections, 0.96×
 for TLS 64 B over 100 connections, 1.79× for TCP 64 KiB and 0.88× for unix
-16 B. Against the commit just before the direct write, alternating runs gave
+16 B. TCP 64 KiB is the one row where the full run disagrees: run alone
+(five alternating 3 s runs) it is 1.80× faster with a spread of ±4%
+(15,800 against 28,500 msg/s), while inside the full suite the earlier
+commit itself measures twice its standalone rate, so that row depends on
+what ran before it. Against the commit just before the direct write, alternating runs gave
 2× at 16 KiB and 2.4–2.7× at 32 KiB on both Unix and TCP; a 4 KiB threshold
 made TCP 4 KiB two to five times slower, so the threshold stays at 16 KiB.
 Under Callgrind (deterministic, sender and receiver together) instructions
@@ -227,10 +231,11 @@ unchanged within a few instructions.
   on this machine (nearly every send is late), a sender-side limit rather
   than queueing inside Iris. The TLS rows over 100 connections had over a
   thousand late sends and p99 in milliseconds, against none and 110 µs for
-  the earlier commit in the run after it; five more alternating runs of
-  that row gave overlapping p99 ranges (116–6,750 µs before, 244–1,884 µs
-  after) with equal medians at p50, so this is not resolved as either
-  noise or a regression. Use the late-send fraction to judge a row: with
+  the earlier commit in the run after it. Five more alternating runs gave
+  overlapping p99 ranges (116–6,750 µs before, 244–1,884 µs after), and a
+  second full run on a quieter host the next morning showed the reverse:
+  p99 75 µs with no late sends now, against 99 µs and 84 late sends
+  before. That points to host contention, not a regression. Use the late-send fraction to judge a row: with
   many late sends the latency shows the sender's backlog, not Iris.
 - **Memory.** Unix and TCP connections cost about 2 KiB each at low rates
   (10,000 connections at 10,000 msg/s: 20–22 MiB peak for both
@@ -276,7 +281,7 @@ started, if a closed connection's peer did not acknowledge everything it
 accepted, if the servers did not receive exactly the accepted total, or if
 RSS (last third of samples against the first) or descriptors grow.
 
-Two 45-minute runs on the machine above (2026-12-11):
+Runs on the machine above:
 
 - **First run: failed.** At about 30 minutes one connection on each
   transport closed with `drain_timeout` at the same moment, with 478 of
@@ -305,6 +310,17 @@ Two 45-minute runs on the machine above (2026-12-11):
   17,289 KiB), descriptors at 415 throughout. This run did not exercise a
   real stall.
 
+- **Fourth run, 60 minutes, on the final code (2026-12-12): passed.**
+  35,991,085 messages (Unix 17,999,994, TLS 17,991,091; all accepted
+  messages received), 36,000 connection replacements per transport, no
+  unexpected closes. Descriptors stayed at 417. RSS was 16.8 MiB for the
+  first 1,300 s, stepped once to 18.7 MiB and stayed there for the
+  remaining 2,100 s (first third 17,199 KiB, last third 19,184 KiB). A
+  one-time step that then holds flat looks like allocator or pool
+  high-water growth rather than a leak, but a longer run would settle it.
+  An earlier attempt was cut short at 36 minutes by a host restart, with
+  no failure up to that point.
+
 ## Not measured
 
 - **rtc-zig and NetherNet** (the WebRTC transports Iris replaces) are not
@@ -314,4 +330,4 @@ Two 45-minute runs on the machine above (2026-12-11):
   the obvious next step.
 - Separate machines, real NICs, or more than one loop per process (each
   loop is single-threaded; multi-core scaling comes from more loops).
-- Soak runs longer than 45 minutes, or at the 10,000-connection scale.
+- Soak runs longer than 60 minutes, or at the 10,000-connection scale.
