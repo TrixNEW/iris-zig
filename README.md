@@ -19,6 +19,7 @@
 Iris is a lightweight transport library for communication between backend services over Unix domain sockets and mutually authenticated TLS connections.
 
 Built on Linux's `epoll`, Iris provides asynchronous message delivery, explicit backpressure, bounded resource usage, and application-level delivery accounting through a native Zig API and C ABI.
+> Originally built for a lighter internal transport for [Bifrost](https://github.com/TrixNEW/Bifrost) ([Issue Thread](https://github.com/TrixNEW/Bifrost/issues/6))
 
 ## Features
 
