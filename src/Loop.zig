@@ -1332,7 +1332,7 @@ fn sendDirect(loop: *Loop, c: *Connection, data: []const u8) SendError!u64 {
     } else {
         c.delivery.transmitted += 1;
         // A queued send would have carried a pending ACK with it.
-        if (c.delivery.received != c.ack_sent) loop.dirty.push(c);
+        if (c.delivery.received != c.ack_sent and c.tx_control < max_control_queued and loop.queueAck(c)) loop.dirty.push(c);
     }
     loop.stats.bytes_sent += sent;
     loop.stats.messages_sent += 1;
@@ -1920,6 +1920,15 @@ fn appendControl(loop: *Loop, c: *Connection, t: frame.Type, payload: []const u8
     return true;
 }
 
+/// Queues an ACK for everything received. False after failing the connection.
+fn queueAck(loop: *Loop, c: *Connection) bool {
+    var v: [8]u8 = undefined;
+    std.mem.writeInt(u64, &v, c.delivery.received, .big);
+    if (!loop.appendControl(c, .ack, &v)) return false;
+    c.ack_sent = c.delivery.received;
+    return true;
+}
+
 fn flushConn(loop: *Loop, c: *Connection) void {
     switch (c.state) {
         .connecting, .handshake, .closed => return,
@@ -1932,12 +1941,7 @@ fn flushConn(loop: *Loop, c: *Connection) void {
         }
         const ack_due = c.delivery.received != c.ack_sent and
             (c.delivery.received - c.ack_sent >= ack_batch or c.state == .closing or c.tx.len() > 0);
-        if (ack_due and !c.close_queued and c.tx_control < max_control_queued) {
-            var v: [8]u8 = undefined;
-            std.mem.writeInt(u64, &v, c.delivery.received, .big);
-            if (!loop.appendControl(c, .ack, &v)) return;
-            c.ack_sent = c.delivery.received;
-        }
+        if (ack_due and !c.close_queued and c.tx_control < max_control_queued and !loop.queueAck(c)) return;
         if (c.state == .closing and !c.close_queued) {
             var v: [2]u8 = undefined;
             std.mem.writeInt(u16, &v, if (c.peer_initiated) @backingInt(frame.CloseCode.normal) else c.close_code, .big);
@@ -2161,11 +2165,8 @@ fn sweep(loop: *Loop) void {
                         loop.dirty.push(c);
                     }
                     if (c.delivery.received != c.ack_sent and now - c.unacked_since >= ack_interval_ns and c.tx_control < max_control_queued) {
-                        var v: [8]u8 = undefined;
-                        std.mem.writeInt(u64, &v, c.delivery.received, .big);
                         budget -|= sweep_write_cost;
-                        if (!loop.appendControl(c, .ack, &v)) continue;
-                        c.ack_sent = c.delivery.received;
+                        if (!loop.queueAck(c)) continue;
                         loop.dirty.push(c);
                     }
                 }

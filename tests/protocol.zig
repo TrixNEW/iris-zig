@@ -563,3 +563,29 @@ test "a direct send that fails closes the connection and leaves the message read
     try std.testing.expectEqual(@as(usize, 1), seen.closed.items.len);
     try std.testing.expectEqualSlices(u8, payload, seen.messages.items[0].data);
 }
+
+test "a reply written directly is followed by the pending ACK without waiting for the sweep" {
+    const f = try Fixture.init(.{}, .{});
+    defer f.deinit();
+    echo = false;
+    const r = try f.open();
+    defer r.deinit();
+    while (seen.opened.items.len == 0) Raw.drive(f.loop);
+    const conn = seen.opened.items[0];
+    try r.sendFrame(f.loop, .data, "request");
+    while (seen.messages.items.len == 0) Raw.drive(f.loop);
+
+    const reply = try gpa.alloc(u8, 64 << 10);
+    defer gpa.free(reply);
+    @memset(reply, 7);
+    const start = util.now();
+    _ = try f.loop.send(conn, reply);
+    try std.testing.expectEqual(@as(?u32, frame.header_len + 8), f.loop.queued(conn));
+    const buf = try gpa.alloc(u8, reply.len);
+    defer gpa.free(buf);
+    try std.testing.expectEqualSlices(u8, reply, try r.readData(f.loop, buf));
+    const h = try r.readFrame(f.loop, buf);
+    try std.testing.expectEqual(frame.Type.ack, h.type);
+    try std.testing.expectEqual(@as(u64, 1), std.mem.readInt(u64, buf[0..8], .big));
+    try std.testing.expect(util.now() - start < 500 * std.time.ns_per_ms);
+}
