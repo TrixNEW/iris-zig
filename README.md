@@ -100,14 +100,14 @@ What the repository runs, and what was run while developing it:
   multi-loop listeners), C ABI test; passing in Debug, ReleaseSafe,
   ReleaseFast and with ThreadSanitizer.
 - Fuzz targets for the frame parser and a hostile peer driving a real loop
-  (checking resource invariants), without findings: on the final code the
-  frame parser for 4 million iterations and the hostile peer for 2
-  million, plus earlier revisions.
+  (checking resource invariants). The audit ran over 6 million iterations
+  across revisions, including 300,746 after the send capacity change.
 - Valgrind memcheck on the integration and C ABI tests: no errors, no
   leaks.
 - Interop against an independent Python implementation of the protocol
   over OpenSSL TLS, in both directions, including refused TLS 1.2,
-  missing and untrusted client certificates.
+  missing and untrusted client certificates, ticket bursts and both
+  KeyUpdate requests.
 - Cross-builds for aarch64-linux-gnu, aarch64-linux-musl and
   x86_64-linux-musl.
 - Adversarial review of the protocol, memory, concurrency, security,

@@ -193,7 +193,13 @@ for TLS 64 B over 100 connections, 1.79× for TCP 64 KiB and 0.88× for unix
 (five alternating 3 s runs) it is 1.80× faster with a spread of ±4%
 (15,800 against 28,500 msg/s), while inside the full suite the earlier
 commit itself measures twice its standalone rate, so that row depends on
-what ran before it. Against the commit just before the direct write, alternating runs gave
+what ran before it. A follow-up isolated glibc heap churn on `0c3e95a`.
+Setting both `MALLOC_TRIM_THRESHOLD_` and `MALLOC_MMAP_THRESHOLD_` to
+8388608 for the standalone case reduced median minor faults from 254,210
+to 547 and raised throughput from 12,226 to 40,170 msg/s (three
+`--quick` runs each). The library leaves allocator settings alone.
+
+Against the commit just before the direct write, alternating runs gave
 2× at 16 KiB and 2.4–2.7× at 32 KiB on both Unix and TCP; a 4 KiB threshold
 made TCP 4 KiB two to five times slower, so the threshold stays at 16 KiB.
 Under Callgrind (deterministic, sender and receiver together) instructions
@@ -311,24 +317,30 @@ Runs on the machine above:
   17,289 KiB), descriptors at 415 throughout. This run did not exercise a
   real stall.
 
-- **Fourth run, 60 minutes, on the final code (2026-12-12): passed.**
+- **Fourth run, 60 minutes, before the audit (2026-12-12): passed.**
   35,991,085 messages (Unix 17,999,994, TLS 17,991,091; all accepted
   messages received), 36,000 connection replacements per transport, no
   unexpected closes. Descriptors stayed at 417. RSS was 16.8 MiB for the
   first 1,300 s, stepped once to 18.7 MiB and stayed there for the
-  remaining 2,100 s (first third 17,199 KiB, last third 19,184 KiB). A
-  one-time step that then holds flat looks like allocator or pool
-  high-water growth rather than a leak, but a longer run would settle it.
+  remaining 2,100 s (first third 17,199 KiB, last third 19,184 KiB).
+  A separate instrumented run reproduced a smaller step after a 275 ms
+  stall. RSS rose from 16.6 to 17.5 MiB while glibc `mallinfo2` showed
+  927,328 more free arena bytes and only 2,464 more in use. This explains
+  how a burst can leave RSS higher. The original run had no heap trace.
   An earlier attempt was cut short at 36 minutes by a host restart, with
   no failure up to that point.
 
+## Audit comparison
+
+At `1e728ce`, three 3 s runs per transport with one connection, 64 KiB
+messages and CPU affinity 4,8 on WSL2 gave median MiB/s of 3,362 for
+batched raw TCP, 1,287 for Iris TCP, 192 for Iris TLS and 103 for the
+existing rtc-zig binary (`rtc-bench throughput 65536 3 reliable`).
+The protocols and batching differ. Other verification ran concurrently.
+
 ## Not measured
 
-- **rtc-zig and NetherNet** (the WebRTC transports Iris replaces) are not
-  compared: building them in this benchmark would mean changing those
-  repositories, which this project does not do. Comparing them on the same
-  machine with the same message sizes and the open-loop method above is
-  the obvious next step.
+- Open-loop latency against rtc-zig or NetherNet.
 - Separate machines, real NICs, or more than one loop per process (each
   loop is single-threaded; multi-core scaling comes from more loops).
 - Soak runs longer than 60 minutes, or at the 10,000-connection scale.
