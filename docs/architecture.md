@@ -104,8 +104,10 @@ different threads; everything else belongs to one loop.
   has been reused 2³² times.
 - `listen` copies the Unix UID/GID policy; the caller's slices need not
   outlive the call.
-- `send` copies the message into the connection's send queue; the caller
-  keeps ownership of its buffer.
+- `send` copies the message into the connection's send queue, except that a
+  message of 16 KiB or more for an idle plaintext socket is written straight
+  from the caller's buffer and only the part the kernel refuses is copied.
+  Either way the caller keeps ownership of its buffer.
 - A `message` event's `data` borrows the loop's receive buffer and is valid
   until the next `next` or `poll` call. Copy it to keep it.
 - `listen` with TLS takes its own reference to the `tls.Context`, so the

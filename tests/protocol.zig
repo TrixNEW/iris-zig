@@ -502,3 +502,34 @@ test "a peer that floods PINGs without reading cannot grow the send queue" {
     try std.testing.expectEqual(@as(usize, 0), seen.closed.items.len);
     try std.testing.expect(max_queued <= 4096 + 64);
 }
+
+test "large sends are written directly and only the unwritten rest is queued" {
+    const f = try Fixture.init(.{}, .{});
+    defer f.deinit();
+    echo = false;
+    const r = try f.open();
+    defer r.deinit();
+    while (seen.opened.items.len == 0) Raw.drive(f.loop);
+    const conn = seen.opened.items[0];
+
+    const big = try gpa.alloc(u8, 600 << 10);
+    defer gpa.free(big);
+    for (big, 0..) |*b, i| b.* = @truncate(i *% 7);
+    const mid = big[1..(64 << 10)];
+    const got = try gpa.alloc(u8, big.len);
+    defer gpa.free(got);
+
+    // The peer is not reading, so the kernel takes only part of the frame.
+    _ = try f.loop.send(conn, big);
+    const rest = f.loop.queued(conn).?;
+    try std.testing.expect(rest > 0 and rest < big.len);
+    try std.testing.expectEqualSlices(u8, big, try r.readData(f.loop, got));
+
+    // With the queue drained a whole frame fits in the socket buffer.
+    while (f.loop.queued(conn).? > 0) Raw.drive(f.loop);
+    _ = try f.loop.send(conn, mid);
+    try std.testing.expectEqual(@as(?u32, 0), f.loop.queued(conn));
+    try std.testing.expectEqualSlices(u8, mid, try r.readData(f.loop, got));
+    try std.testing.expectEqual(@as(u64, 2), f.loop.delivery(conn).?.transmitted);
+    try std.testing.expectEqual(@as(usize, 0), seen.closed.items.len);
+}

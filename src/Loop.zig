@@ -436,6 +436,8 @@ const ack_interval_ns = std.time.ns_per_s;
 /// grow the send queue past the watermark. Skipped ACKs are sent later
 /// (they are cumulative); skipped PONGs are not owed.
 const max_control_queued = 4096;
+/// Below this a copy is cheaper than a system call per message.
+const direct_send_min = 16 << 10;
 /// Pause before retrying accept after descriptor or memory exhaustion.
 const accept_backoff_ns = 100 * std.time.ns_per_ms;
 /// Sweep work per `poll`: checking a connection costs 1; queueing a frame
@@ -1279,12 +1281,47 @@ pub fn send(loop: *Loop, handle: Conn, data: []const u8) SendError!u64 {
         return error.WouldBlock;
     }
     const total: u32 = frame.header_len + @as(u32, @intCast(data.len));
-    try c.tx.reserveGrowing(&loop.pool, total);
+    var hdr: [frame.header_len]u8 = undefined;
+    frame.writeHeader(&hdr, .data, @intCast(data.len));
+    // A large message for an idle plaintext socket is written straight from
+    // the caller's buffer; only what the kernel does not take is copied.
+    var sent: u32 = 0;
+    if (data.len >= direct_send_min and c.tx.len() == 0 and c.writable and c.session == null) {
+        switch (sys.sendv(c.fd, &.{ .{ .base = &hdr, .len = hdr.len }, .{ .base = data.ptr, .len = data.len } })) {
+            .ok => |n| sent = @intCast(n),
+            .err => |e| if (e == .AGAIN) {
+                c.writable = false;
+            } else {
+                loop.fail(c, transportReason(e));
+                return error.Closed;
+            },
+        }
+        loop.stats.bytes_sent += sent;
+        if (sent == total) {
+            loop.stats.messages_sent += 1;
+            c.delivery.accepted += 1;
+            c.delivery.transmitted += 1;
+            return c.delivery.accepted;
+        }
+    }
+    c.tx.reserveGrowing(&loop.pool, total - sent) catch |err| {
+        if (sent == 0) return err;
+        // Part of the frame is on the wire: the stream cannot continue.
+        loop.fail(c, .out_of_memory);
+        return error.Closed;
+    };
     if (c.tx.len() == 0) startWriteClock(c);
-    frame.writeHeader(c.tx.spare()[0..frame.header_len], .data, @intCast(data.len));
-    @memcpy(c.tx.spare()[frame.header_len..][0..data.len], data);
-    c.tx.tail += total;
-    loop.stats.send_queue_bytes += total;
+    if (sent > 0) {
+        c.tx_frame_left = total - sent;
+        c.tx_frame_data = true;
+    }
+    const head = hdr[@min(sent, frame.header_len)..];
+    const body = data[sent -| frame.header_len ..];
+    const spare = c.tx.spare();
+    @memcpy(spare[0..head.len], head);
+    @memcpy(spare[head.len..][0..body.len], body);
+    c.tx.tail += total - sent;
+    loop.stats.send_queue_bytes += total - sent;
     loop.stats.messages_sent += 1;
     c.delivery.accepted += 1;
     loop.dirty.push(c);

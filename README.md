@@ -137,7 +137,9 @@ commits have not been pushed.
 - Each TLS connection holds Mbed TLS record buffers (about 37–39 KiB per side).
 - No per-source limit on connections in handshake: one unauthenticated
   host can occupy every handshake slot until the handshake timeout.
-- `send` copies the message; there is no zero-copy send.
+- `send` copies the message unless it is at least 16 KiB and the plaintext
+  socket is idle; TLS always copies, and there is no zero-copy send that
+  borrows the caller's buffer past the call.
 - Deadlines are checked by a periodic sweep and can fire up to one sweep
   interval (100 ms by default) late.
 - A paused connection is exempt from the idle timeout, so if its peer dies
