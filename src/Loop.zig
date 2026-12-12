@@ -1325,7 +1325,7 @@ fn sendDirect(loop: *Loop, c: *Connection, data: []const u8) SendError!u64 {
         const head = hdr[@min(sent, frame.header_len)..];
         const spare = c.tx.spare();
         @memcpy(spare[0..head.len], head);
-        @memcpy(spare[head.len..][0 .. rest - head.len], data[sent -| frame.header_len ..]);
+        @memcpy(spare[head.len..][0 .. rest - head.len], data[sent -| frame.header_len..]);
         c.tx.tail += rest;
         loop.stats.send_queue_bytes += rest;
         loop.dirty.push(c);
