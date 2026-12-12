@@ -1331,12 +1331,12 @@ fn sendDirect(loop: *Loop, c: *Connection, data: []const u8) SendError!u64 {
         loop.dirty.push(c);
     } else {
         c.delivery.transmitted += 1;
-        // A queued send would have carried a pending ACK with it.
-        if (c.delivery.received != c.ack_sent and c.tx_control < max_control_queued and loop.queueAck(c)) loop.dirty.push(c);
     }
     loop.stats.bytes_sent += sent;
     loop.stats.messages_sent += 1;
     c.delivery.accepted += 1;
+    // An ACK allocation failure snapshots delivery in the closed event.
+    if (sent == total and c.delivery.received != c.ack_sent and loop.queueAck(c)) loop.dirty.push(c);
     return c.delivery.accepted;
 }
 
@@ -1885,11 +1885,7 @@ fn onEof(loop: *Loop, c: *Connection) void {
     // A frame cut short is what a crashed or aborting peer leaves behind.
     if (c.rx.len() > 0 or c.rx_skip > 0) return loop.fail(c, .peer_eof);
     c.eof = true;
-    if (!c.peer_closed) {
-        // The stream ended without a close frame. That only completes a
-        // close we started and already finished sending.
-        return loop.fail(c, if (c.state == .closing and c.shut_wr) .local else .peer_eof);
-    }
+    if (!c.peer_closed) return loop.fail(c, .peer_eof);
     if (c.shut_wr) loop.finishClose(c);
 }
 
@@ -1941,7 +1937,7 @@ fn flushConn(loop: *Loop, c: *Connection) void {
         }
         const ack_due = c.delivery.received != c.ack_sent and
             (c.delivery.received - c.ack_sent >= ack_batch or c.state == .closing or c.tx.len() > 0);
-        if (ack_due and !c.close_queued and c.tx_control < max_control_queued and !loop.queueAck(c)) return;
+        if (ack_due and !c.close_queued and (c.state == .closing or c.tx_control < max_control_queued) and !loop.queueAck(c)) return;
         if (c.state == .closing and !c.close_queued) {
             var v: [2]u8 = undefined;
             std.mem.writeInt(u16, &v, if (c.peer_initiated) @backingInt(frame.CloseCode.normal) else c.close_code, .big);

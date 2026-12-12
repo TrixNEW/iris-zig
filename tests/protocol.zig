@@ -245,6 +245,19 @@ test "peer EOF without close frame is reported" {
     try std.testing.expectEqual(@as(u64, 1), seen.closed.items[0].delivery.received);
 }
 
+test "EOF without a reply to our CLOSE is not a confirmed close" {
+    const f = try Fixture.init(.{}, .{});
+    defer f.deinit();
+    const r = try f.open();
+    defer r.deinit();
+    while (seen.opened.items.len == 0) Raw.drive(f.loop);
+    f.loop.close(seen.opened.items[0], .graceful);
+    var payload: [8]u8 = undefined;
+    while ((try r.readFrame(f.loop, &payload)).type != .close) {}
+    _ = std.os.linux.shutdown(r.fd, std.os.linux.SHUT.WR);
+    try expectClosedWith(f, r, .peer_eof);
+}
+
 test "unauthorized unix peers never reach the application" {
     var dir = try util.TmpDir.init();
     defer dir.deinit();
@@ -562,6 +575,25 @@ test "a direct send that fails closes the connection and leaves the message read
     try std.testing.expectEqual(@as(?iris.CloseReason, .reset), f.lastClose());
     try std.testing.expectEqual(@as(usize, 1), seen.closed.items.len);
     try std.testing.expectEqualSlices(u8, payload, seen.messages.items[0].data);
+}
+
+test "a direct reply is accounted for even if allocating the ACK fails" {
+    const f = try Fixture.init(.{ .pooled_buffers = 0 }, .{});
+    defer f.deinit();
+    echo = false;
+    const r = try f.open();
+    defer r.deinit();
+    try r.sendFrame(f.loop, .data, "request");
+    while (seen.messages.items.len == 0) Raw.drive(f.loop);
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    f.loop.pool.gpa = failing.allocator();
+    defer f.loop.pool.gpa = gpa;
+    const reply: [16 << 10]u8 = @splat(7);
+    const seq = try f.loop.send(seen.opened.items[0], &reply);
+    const closed = f.loop.next().?.closed;
+    try std.testing.expectEqual(iris.CloseReason.out_of_memory, closed.reason);
+    try std.testing.expectEqual(seq, closed.delivery.accepted);
+    try std.testing.expectEqual(seq, closed.delivery.transmitted);
 }
 
 test "a reply written directly is followed by the pending ACK without waiting for the sweep" {
