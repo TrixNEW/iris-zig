@@ -352,6 +352,9 @@ const Connection = struct {
     last_tx: i64,
     partial_since: i64 = 0,
     drain_deadline: i64 = 0,
+    /// When the peer was first seen to have stopped sending (or the
+    /// transport failed); only acted on while paused.
+    hangup_at: i64 = 0,
 
     turn: u32 = 0,
     ready: Link = .{},
@@ -1027,6 +1030,13 @@ fn applyTcpOptions(fd_: sys.fd_t, o: ConnOptions) void {
         _ = sys.setsockoptInt(fd_, linux.IPPROTO.TCP, linux.TCP.KEEPIDLE, @intCast(o.tcp_keepalive_idle_s));
         _ = sys.setsockoptInt(fd_, linux.IPPROTO.TCP, linux.TCP.KEEPINTVL, @intCast(@max(1, o.tcp_keepalive_interval_s)));
         _ = sys.setsockoptInt(fd_, linux.IPPROTO.TCP, linux.TCP.KEEPCNT, @intCast(@max(1, o.tcp_keepalive_count)));
+        // Keepalive is suspended while data (such as a PING) is
+        // unacknowledged, leaving a dead peer to retransmission timeouts of
+        // about 15 minutes. Give up on unacknowledged data after the same
+        // time keepalive would take, but never before `write_timeout_ms`.
+        const keepalive_ms = (@as(u64, o.tcp_keepalive_idle_s) + @as(u64, @max(1, o.tcp_keepalive_interval_s)) * @max(1, o.tcp_keepalive_count)) * 1000;
+        const user_timeout = @min(@max(keepalive_ms, o.write_timeout_ms), std.math.maxInt(c_int));
+        _ = sys.setsockoptInt(fd_, linux.IPPROTO.TCP, linux.TCP.USER_TIMEOUT, @intCast(user_timeout));
     }
     if (o.send_buffer_bytes != 0) _ = sys.setsockoptInt(fd_, linux.SOL.SOCKET, linux.SO.SNDBUF, @intCast(o.send_buffer_bytes));
     if (o.receive_buffer_bytes != 0) _ = sys.setsockoptInt(fd_, linux.SOL.SOCKET, linux.SO.RCVBUF, @intCast(o.receive_buffer_bytes));
@@ -1263,6 +1273,7 @@ pub fn send(loop: *Loop, handle: Conn, data: []const u8) SendError!u64 {
     }
     const total: u32 = frame.header_len + @as(u32, @intCast(data.len));
     try c.tx.reserveGrowing(&loop.pool, total);
+    if (c.tx.len() == 0) startWriteClock(c);
     frame.writeHeader(c.tx.spare()[0..frame.header_len], .data, @intCast(data.len));
     @memcpy(c.tx.spare()[frame.header_len..][0..data.len], data);
     c.tx.tail += total;
@@ -1275,7 +1286,16 @@ pub fn send(loop: *Loop, handle: Conn, data: []const u8) SendError!u64 {
 
 /// Writes queued data now instead of at the next `poll`.
 pub fn flush(loop: *Loop) void {
+    // Progress is timed from now, not from the last poll.
+    loop.now = sys.now();
     loop.flushDirty();
+}
+
+/// `write_timeout_ms` measures how long queued data waits for progress,
+/// so its clock starts when the queue stops being empty. Read fresh: the
+/// application may queue long after the last `poll`.
+fn startWriteClock(c: *Connection) void {
+    c.last_tx = sys.now();
 }
 
 /// Stops (or resumes) reading from a connection. The peer is slowed by
@@ -1394,6 +1414,9 @@ fn dispatch(loop: *Loop, ev: linux.epoll_event) void {
             const writable = ev.events & (linux.EPOLL.OUT | linux.EPOLL.HUP | linux.EPOLL.ERR) != 0;
             if (readable) c.readable = true;
             if (writable) c.writable = true;
+            if (ev.events & (linux.EPOLL.RDHUP | linux.EPOLL.HUP | linux.EPOLL.ERR) != 0 and c.hangup_at == 0) {
+                c.hangup_at = loop.now;
+            }
             switch (c.state) {
                 .connecting, .handshake => loop.ready.push(c),
                 .preface, .open, .closing => {
@@ -1817,6 +1840,7 @@ fn appendControl(loop: *Loop, c: *Connection, t: frame.Type, payload: []const u8
     frame.writeHeader(bytes[0..frame.header_len], t, @intCast(payload.len));
     @memcpy(bytes[frame.header_len..][0..payload.len], payload);
     const n = frame.header_len + payload.len;
+    if (c.tx.len() == 0) startWriteClock(c);
     c.tx.append(&loop.pool, bytes[0..n]) catch {
         loop.fail(c, .out_of_memory);
         return false;
@@ -2046,6 +2070,16 @@ fn sweep(loop: *Loop) void {
                         loop.fail(c, .idle_timeout);
                         continue;
                     }
+                    // The peer of a paused connection hung up or its
+                    // transport failed: nothing more will arrive. What did
+                    // arrive waits unread for idle_timeout_ms in case the
+                    // application resumes, then the connection is closed.
+                    if (c.paused and c.hangup_at != 0 and c.opts.idle_timeout_ms != 0 and now - @max(c.hangup_at, c.last_rx) >= c.idleTimeoutNs()) {
+                        budget -|= sweep_write_cost;
+                        const e = sys.socketError(c.fd);
+                        loop.fail(c, if (e == .SUCCESS) .peer_eof else transportReason(e));
+                        continue;
+                    }
                     if (c.opts.heartbeat_ms != 0 and quiet >= @as(i64, c.opts.heartbeat_ms) * ms and !c.ping_out) {
                         var payload: [8]u8 = undefined;
                         std.mem.writeInt(i64, &payload, now, .big);
@@ -2168,5 +2202,34 @@ test "receiving cannot deadlock when starved connections hold all the memory" {
         loop.dropRxClaims(x);
         loop.rx_bytes -= x.rx.mem.len;
         x.rx.mem = &.{};
+    }
+}
+
+test "the write clock starts when the send queue stops being empty" {
+    const loop = try Loop.init(std.testing.allocator, .{});
+    defer loop.deinit();
+    var c = testConn();
+    const before = sys.now();
+    try std.testing.expect(loop.appendControl(&c, .pong, &@as([8]u8, @splat(0))));
+    try std.testing.expect(c.last_tx >= before);
+    loop.stats.send_queue_bytes -= c.tx.len();
+    c.tx.free(&loop.pool);
+}
+
+test "keepalive gives up on unacknowledged data no sooner than the write timeout" {
+    for ([_]struct { o: ConnOptions, ms: c_int }{
+        .{ .o = .{}, .ms = 60_000 },
+        .{ .o = .{ .write_timeout_ms = 90_000 }, .ms = 90_000 },
+    }) |case| {
+        const fd_ = switch (sys.socket(linux.AF.INET, linux.SOCK.STREAM, linux.IPPROTO.TCP)) {
+            .ok => |v| v,
+            .err => return error.SkipZigTest,
+        };
+        defer sys.close(fd_);
+        applyTcpOptions(fd_, case.o);
+        var v: c_int = 0;
+        var len: linux.socklen_t = @sizeOf(c_int);
+        _ = linux.getsockopt(fd_, linux.IPPROTO.TCP, linux.TCP.USER_TIMEOUT, std.mem.asBytes(&v), &len);
+        try std.testing.expectEqual(case.ms, v);
     }
 }

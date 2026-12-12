@@ -459,3 +459,24 @@ test "peers share a tight receive budget and all finish in order" {
     // Pooled buffers include send queues (ACKs); allow one extra buffer.
     try std.testing.expect(max_buffered <= budget + (64 << 10));
 }
+
+test "a paused connection whose peer hung up is closed after the idle timeout" {
+    const f = try Fixture.init(.{ .sweep_interval_ms = 10 }, .{ .idle_timeout_ms = 200, .heartbeat_ms = 0 });
+    defer f.deinit();
+    echo = false;
+    const r = try f.open();
+    while (seen.opened.items.len == 0) Raw.drive(f.loop);
+    f.loop.setPaused(seen.opened.items[0], true);
+    // Paused and silent past the idle timeout: still open.
+    const t0 = util.now();
+    while (util.now() - t0 < 300 * std.time.ns_per_ms) Raw.drive(f.loop);
+    try std.testing.expectEqual(@as(usize, 0), seen.closed.items.len);
+    // The peer sends a message and goes away; it is never read.
+    try r.sendFrame(f.loop, .data, "unread");
+    r.deinit();
+    const t1 = util.now();
+    while (seen.closed.items.len == 0 and util.now() - t1 < 3 * std.time.ns_per_s) Raw.drive(f.loop);
+    try std.testing.expectEqual(@as(?iris.CloseReason, .peer_eof), f.lastClose());
+    try std.testing.expect(util.now() - t1 >= 150 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(usize, 0), seen.messages.items.len);
+}

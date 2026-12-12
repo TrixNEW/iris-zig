@@ -155,7 +155,12 @@ Each connection has a send queue with a high and a low watermark
   connection's messages, letting TCP flow control push back on its peer.
   The idle and frame timeouts do not apply while a connection is paused or
   waiting for receive memory (the peer's traffic is waiting unread); they
-  restart when it reads again.
+  restart when it reads again. A paused connection still notices its peer
+  hanging up or its transport failing (from epoll, without reading): it
+  is then closed after `idle_timeout_ms` unless resumed first, so what the
+  peer sent is not lost to a short pause. On TCP, `TCP_USER_TIMEOUT` is set
+  to the keepalive time (but at least `write_timeout_ms`), so a dead peer
+  is detected in about a minute even while a PING is unacknowledged.
 - A peer that stops reading cannot hold memory forever: if queued data
   makes no progress for `write_timeout_ms` the connection is closed.
 
@@ -171,7 +176,7 @@ connections hold no buffers.
 | `heartbeat_ms` | 15 s | — sends a PING after this much silence |
 | `idle_timeout_ms` | 45 s | nothing received for this long |
 | `frame_timeout_ms` | 30 s | a started frame does not complete in time (slowloris) |
-| `write_timeout_ms` | 30 s | queued data makes no progress |
+| `write_timeout_ms` | 30 s | queued data makes no progress (timed from when the queue became non-empty, or from the last progress) |
 | `drain_timeout_ms` | 5 s | a graceful close does not finish |
 
 Deadlines are checked every `sweep_interval_ms` (100 ms), so they fire up
