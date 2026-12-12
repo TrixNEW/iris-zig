@@ -1043,7 +1043,7 @@ fn applyTcpOptions(fd_: sys.fd_t, o: ConnOptions) void {
         // unacknowledged, leaving a dead peer to retransmission timeouts of
         // about 15 minutes. Give up on unacknowledged data after the same
         // time keepalive would take, but never before `write_timeout_ms`.
-        const keepalive_ms = (@as(u64, o.tcp_keepalive_idle_s) + @as(u64, @max(1, o.tcp_keepalive_interval_s)) * @max(1, o.tcp_keepalive_count)) * 1000;
+        const keepalive_ms = (@as(u64, o.tcp_keepalive_idle_s) + @as(u64, @max(1, o.tcp_keepalive_interval_s)) * @max(1, o.tcp_keepalive_count)) *| 1000;
         const user_timeout = @min(@max(keepalive_ms, o.write_timeout_ms), std.math.maxInt(c_int));
         _ = sys.setsockoptInt(fd_, linux.IPPROTO.TCP, linux.TCP.USER_TIMEOUT, @intCast(user_timeout));
     }
@@ -2293,6 +2293,7 @@ test "keepalive gives up on unacknowledged data no sooner than the write timeout
     for ([_]struct { o: ConnOptions, ms: c_int }{
         .{ .o = .{}, .ms = 60_000 },
         .{ .o = .{ .write_timeout_ms = 90_000 }, .ms = 90_000 },
+        .{ .o = .{ .tcp_keepalive_interval_s = std.math.maxInt(c_int), .tcp_keepalive_count = std.math.maxInt(c_int) }, .ms = std.math.maxInt(c_int) },
     }) |case| {
         const fd_ = switch (sys.socket(linux.AF.INET, linux.SOCK.STREAM, linux.IPPROTO.TCP)) {
             .ok => |v| v,
