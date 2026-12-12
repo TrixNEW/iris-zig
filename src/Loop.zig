@@ -1264,7 +1264,7 @@ pub const SendError = error{
 /// Queues one message. On success it will be transmitted unless the
 /// connection fails, and the returned sequence number identifies it in
 /// `Delivery`. On error nothing was queued.
-pub fn send(loop: *Loop, handle: Conn, data: []const u8) SendError!u64 {
+pub inline fn send(loop: *Loop, handle: Conn, data: []const u8) SendError!u64 {
     const c = loop.conn(handle) orelse return error.InvalidHandle;
     switch (c.state) {
         .open => {},

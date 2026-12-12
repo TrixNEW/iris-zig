@@ -199,9 +199,10 @@ made TCP 4 KiB two to five times slower, so the threshold stays at 16 KiB.
 Under Callgrind (deterministic, sender and receiver together) instructions
 per message fell from 19,776 to 11,469 for unix 64 KiB, from 18,204 to 9,842
 for TCP 64 KiB and from 48,368 to 38,512 for unix 1 MiB. The unix 16 B
-difference comes from `send` no longer being inlined into the benchmark's
-loop (an LLVM heuristic; C callers never inline it); its cost per call is
-unchanged within a few instructions.
+difference came from `send` no longer being inlined into the benchmark's
+loop; `send` is now always inlined into Zig callers, which brought unix
+16 B back to 1.01× (seven alternating runs each; tcp 16 B 0.98×, unix
+1 KiB 1.00×). The tables above predate that change.
 
 ## Reading the results
 
