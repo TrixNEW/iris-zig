@@ -1329,7 +1329,11 @@ fn sendDirect(loop: *Loop, c: *Connection, data: []const u8) SendError!u64 {
         c.tx.tail += rest;
         loop.stats.send_queue_bytes += rest;
         loop.dirty.push(c);
-    } else c.delivery.transmitted += 1;
+    } else {
+        c.delivery.transmitted += 1;
+        // A queued send would have carried a pending ACK with it.
+        if (c.delivery.received != c.ack_sent) loop.dirty.push(c);
+    }
     loop.stats.bytes_sent += sent;
     loop.stats.messages_sent += 1;
     c.delivery.accepted += 1;
