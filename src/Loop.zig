@@ -1837,8 +1837,14 @@ fn fill(loop: *Loop, c: *Connection, want: u32) Fill {
             loop.fail(c, if (err == error.Transport) transportReason(s.transport_errno) else .protocol_error);
             return .failed;
         };
+        if (!loop.checkKey(c, s)) return .failed;
         switch (r) {
             .n => |n| return loop.received(c, n),
+            .yield => {
+                c.readable = true;
+                loop.ready.push(c);
+                return .wait;
+            },
             .wait => |w| {
                 if (w == .want_read) c.readable = false;
                 return .wait;
@@ -1862,7 +1868,6 @@ fn received(loop: *Loop, c: *Connection, n: usize) Fill {
     c.rx.tail += @intCast(n);
     c.last_rx = loop.now;
     loop.stats.bytes_received += n;
-    if (c.session) |s| if (!loop.checkKey(c, s)) return .failed;
     return .progress;
 }
 

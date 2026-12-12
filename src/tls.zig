@@ -260,7 +260,7 @@ pub const Session = struct {
     ctx: *Context,
     fd: sys.fd_t,
     /// Set when the socket returned EAGAIN on write.
-    blocked_write: bool = false,
+    read_budget: ?u8 = null,
     /// Errno or end of stream seen by the BIO, for diagnostics.
     transport_errno: linux.E = .SUCCESS,
     eof: bool = false,
@@ -301,10 +301,14 @@ pub const Session = struct {
     }
 
     /// Reads plaintext. Returns 0 with `want_*` status when nothing is ready.
-    pub fn read(s: *Session, buf: []u8) Error!union(enum) { n: usize, wait: Status } {
+    pub fn read(s: *Session, buf: []u8) Error!union(enum) { n: usize, wait: Status, yield } {
+        // One ssl_read can otherwise consume arbitrarily many ignored tickets.
+        s.read_budget = 64;
+        defer s.read_budget = null;
         const rc = c.mbedtls_ssl_read(&s.ssl, buf.ptr, buf.len);
         if (rc > 0) return .{ .n = @intCast(rc) };
         if (rc == 0 or rc == c.MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return error.Closed;
+        if (rc == c.MBEDTLS_ERR_SSL_WANT_READ and s.read_budget == 0) return .yield;
         return .{ .wait = try s.status(rc) };
     }
 
@@ -385,10 +389,7 @@ pub const Session = struct {
         const s: *Session = @ptrCast(@alignCast(ptr.?));
         return switch (sys.send(s.fd, buf[0..@min(len, std.math.maxInt(c_int))])) {
             .ok => |n| @intCast(n),
-            .err => |e| if (e == .AGAIN) blk: {
-                s.blocked_write = true;
-                break :blk c.MBEDTLS_ERR_SSL_WANT_WRITE;
-            } else blk: {
+            .err => |e| if (e == .AGAIN) c.MBEDTLS_ERR_SSL_WANT_WRITE else blk: {
                 s.transport_errno = e;
                 break :blk bio_send_failed;
             },
@@ -397,12 +398,17 @@ pub const Session = struct {
 
     fn bioRecv(ptr: ?*anyopaque, buf: [*c]u8, len: usize) callconv(.c) c_int {
         const s: *Session = @ptrCast(@alignCast(ptr.?));
+        if (s.read_budget) |*remaining| {
+            if (remaining.* == 0) return c.MBEDTLS_ERR_SSL_WANT_READ;
+            remaining.* -= 1;
+        }
         return switch (sys.read(s.fd, buf[0..@min(len, std.math.maxInt(c_int))])) {
             .ok => |n| if (n == 0) blk: {
                 s.eof = true;
                 break :blk bio_recv_failed;
             } else blk: {
                 s.countIn(buf[0..n]);
+                if (s.blocks_in >= key_limit_blocks) return c.MBEDTLS_ERR_SSL_INVALID_RECORD;
                 break :blk @intCast(n);
             },
             .err => |e| if (e == .AGAIN) c.MBEDTLS_ERR_SSL_WANT_READ else blk: {
@@ -431,6 +437,20 @@ fn externalRandom(
 }
 
 pub const devcert = @import("tls/devcert.zig");
+
+test "the TLS receive callback yields without consuming input and enforces the hard limit" {
+    var fds: [2]sys.fd_t = undefined;
+    if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK, 0, &fds)) != .SUCCESS) return error.SystemResources;
+    defer for (fds) |fd| sys.close(fd);
+    var s: Session = .{ .ssl = undefined, .ctx = undefined, .fd = fds[0], .blocks_in = key_limit_blocks - 2, .read_budget = 0 };
+    const header = [_]u8{ 23, 3, 3, 0, 17 };
+    try std.testing.expectEqual(header.len, linux.write(fds[1], &header, header.len));
+    var buf: [5]u8 = undefined;
+    try std.testing.expectEqual(c.MBEDTLS_ERR_SSL_WANT_READ, Session.bioRecv(&s, &buf, buf.len));
+    s.read_budget = 1;
+    try std.testing.expectEqual(c.MBEDTLS_ERR_SSL_INVALID_RECORD, Session.bioRecv(&s, &buf, buf.len));
+    try std.testing.expectEqual(key_limit_blocks, s.blocks_in);
+}
 
 test "incoming key usage is counted from record framing, however it is split" {
     var s: Session = .{ .ssl = undefined, .ctx = undefined, .fd = -1 };

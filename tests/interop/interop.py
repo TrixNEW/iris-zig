@@ -257,13 +257,11 @@ def main():
             proc.kill()
             proc.wait()
 
-        python_server_for_iris(d, peer, tls_context(d, True, "server"))
-        print("ok iris client -> python server")
-        # OpenSSL servers send TLS 1.3 session tickets by default.
         ctx = tls_context(d, True, "server")
-        ctx.num_tickets = 0
-        python_server_for_iris(d, peer, ctx)
-        print("ok iris client -> python server without tickets")
+        for tickets in (ctx.num_tickets, 0, 80):
+            ctx.num_tickets = tickets
+            python_server_for_iris(d, peer, ctx)
+            print(f"ok iris client -> python server with {tickets} tickets")
 
 
 if __name__ == "__main__":
