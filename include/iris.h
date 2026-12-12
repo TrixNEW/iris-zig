@@ -78,6 +78,7 @@ typedef struct iris_loop_options {
     uint32_t pooled_buffers;
     uint32_t sweep_interval_ms;
     uint32_t accept_batch;
+    /* Sends also block when active send buffers retain twice this many bytes. */
     uint64_t max_send_queue_bytes;
     uint64_t max_receive_buffer_bytes;
     uint32_t handshakes_per_poll;

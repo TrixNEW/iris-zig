@@ -137,11 +137,10 @@ Each connection has a send queue with a high and a low watermark
   low watermark. A sender that respects this never buffers more than the
   high watermark plus one message per connection. At most one `writable`
   event per connection is pending at a time.
-- Send buffers at least double when they must grow, so allocated memory
-  can be up to about twice the queued bytes.
-- `max_send_queue_bytes` bounds send queues across the loop; when it is
-  reached every `send` is refused, and connections refused for that reason
-  get `writable` once the loop-wide total has drained to half.
+- A partial write retains the send buffer until the queue empties. The loop
+  refuses sends when queued bytes reach `max_send_queue_bytes` or active
+  send capacity reaches twice that value. These senders get `writable` once
+  capacity is below its limit and queued bytes have drained to half.
 - Receive buffers are bounded per connection by the largest message plus a
   header, and across the loop by `max_receive_buffer_bytes`. A connection
   whose buffer would push the total over it stops reading and waits in a

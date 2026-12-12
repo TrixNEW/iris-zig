@@ -145,8 +145,8 @@ commits have not been pushed.
   interval (100 ms by default) late.
 - A paused connection whose peer vanishes without a FIN or RST is noticed
   only by TCP keepalive (TCP) or after it is resumed.
-- Send queues grow by doubling, so buffer capacity can reach about twice
-  the queued bytes that `max_send_queue_bytes` counts.
+- Sends stop when queued bytes reach `max_send_queue_bytes` or active send
+  buffer capacity reaches twice that limit.
 - Unix listeners leave a small `<name>.lock` file behind by design.
 - Delivery guarantees hold within one connection. Across reconnects,
   messages above `acknowledged` have an unknown fate; applications needing

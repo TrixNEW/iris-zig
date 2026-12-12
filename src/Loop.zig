@@ -44,6 +44,7 @@ pub const Options = struct {
     pooled_buffers: u32 = 1024,
     /// Bytes queued for sending across all connections before every send
     /// is refused with `error.WouldBlock`.
+    /// Active send buffer capacity also stops admission at twice this value.
     max_send_queue_bytes: usize = 512 << 20,
     /// Receive buffer memory across all connections. Connections that would
     /// exceed it stop reading until memory is released.
@@ -1275,9 +1276,10 @@ pub inline fn send(loop: *Loop, handle: Conn, data: []const u8) SendError!u64 {
     if (data.len > c.peer_max) return error.MessageTooLarge;
     // A queue under the watermark always takes the next message whole, so
     // messages larger than the watermark still make progress.
-    if (c.tx.len() >= c.opts.send_high_watermark or loop.stats.send_queue_bytes >= loop.options.max_send_queue_bytes) {
+    const full = loop.sendBudgetFull();
+    if (c.tx.len() >= c.opts.send_high_watermark or full) {
         loop.stats.send_would_block += 1;
-        c.blocked_by_loop = loop.stats.send_queue_bytes >= loop.options.max_send_queue_bytes;
+        c.blocked_by_loop = full;
         loop.blocked.push(c);
         return error.WouldBlock;
     }
@@ -2045,10 +2047,15 @@ fn consumeTx(loop: *Loop, c: *Connection, n: u32) void {
     loop.stats.send_queue_bytes -= n;
 }
 
-fn notifyWritable(loop: *Loop) void {
-    if (loop.blocked.head == null) return;
-    const total = loop.stats.send_queue_bytes;
+fn sendBudgetFull(loop: *const Loop) bool {
+    // A partial write can leave a large allocation holding only a few bytes.
+    const capacity = loop.pool.bytes - loop.rx_bytes;
     const max = loop.options.max_send_queue_bytes;
+    return loop.stats.send_queue_bytes >= max or capacity / 2 >= max;
+}
+
+fn notifyWritable(loop: *Loop) void {
+    if (loop.blocked.head == null or loop.sendBudgetFull()) return;
     var it = loop.blocked.head;
     while (it) |c| {
         it = c.blocked.next;
@@ -2059,7 +2066,7 @@ fn notifyWritable(loop: *Loop) void {
         if (c.tx.len() > c.opts.send_low_watermark) continue;
         // Sends refused by the loop-wide budget wait for it to drain to
         // half, so they do not flap at the limit.
-        if (if (c.blocked_by_loop) total > max / 2 else total >= max) continue;
+        if (c.blocked_by_loop and loop.stats.send_queue_bytes > loop.options.max_send_queue_bytes / 2) continue;
         loop.blocked.remove(c);
         if (c.writable_queued) continue;
         c.writable_queued = true;
@@ -2278,18 +2285,39 @@ test "receiving cannot deadlock when starved connections hold all the memory" {
     }
 }
 
-test "deadlines start at the operation and a full epoll batch allows one last read" {
-    const loop = try Loop.init(std.testing.allocator, .{});
-    defer loop.deinit();
+fn testSocket(loop: *Loop) !*Connection {
     const fd = switch (sys.socket(linux.AF.UNIX, linux.SOCK.STREAM, 0)) {
         .ok => |v| v,
         .err => return error.SystemResources,
     };
+    errdefer sys.close(fd);
+    return loop.create(fd, .unix, .{}, null, 0);
+}
+
+test "retained send capacity applies backpressure until the buffer is released" {
+    const loop = try Loop.init(std.testing.allocator, .{ .max_send_queue_bytes = 32 << 10 });
+    defer loop.deinit();
+    const c = try testSocket(loop);
+    c.state = .open;
+    c.peer_max = frame.max_payload;
+    c.writable = false;
+    const handle: Conn = @fromBackingInt(c.handle);
+    _ = try loop.send(handle, &@as([64 << 10]u8, @splat(0)));
+    loop.consumeTx(c, c.tx.len() - 1);
+    try std.testing.expectError(error.WouldBlock, loop.send(handle, "next"));
+    loop.notifyWritable();
+    try std.testing.expect(!c.writable_queued);
+    loop.consumeTx(c, 1);
+    loop.flush();
+    try std.testing.expectEqual(handle, loop.next().?.writable.conn);
+    try std.testing.expectEqual(@as(u64, 2), try loop.send(handle, "next"));
+}
+
+test "deadlines start at the operation and a full epoll batch allows one last read" {
+    const loop = try Loop.init(std.testing.allocator, .{});
+    defer loop.deinit();
     loop.now -= 60 * std.time.ns_per_s;
-    const c = loop.create(fd, .unix, .{}, null, 0) catch |err| {
-        sys.close(fd);
-        return err;
-    };
+    const c = try testSocket(loop);
     try std.testing.expect(readDeadline(c, sys.now()) == null);
     c.state = .open;
     c.last_rx = loop.now;
