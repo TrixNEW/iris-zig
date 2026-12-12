@@ -1,5 +1,4 @@
-//! Thin Linux syscall wrappers: retry EINTR, map errno to Zig errors, and
-//! keep the raw errno available where callers need to classify it.
+//! Linux syscall wrappers: retry EINTR, map errno to Zig errors.
 
 const std = @import("std");
 const linux = std.os.linux;

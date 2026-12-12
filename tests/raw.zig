@@ -1,5 +1,4 @@
-//! A hand-driven peer speaking raw bytes, for feeding the loop exact,
-//! fragmented or hostile input.
+//! Hand-driven raw-byte peer for exact, fragmented or hostile input.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -100,7 +99,6 @@ pub fn waitClosed(r: Raw, loop: *iris.Loop, timeout_ms: i64) !usize {
     }
 }
 
-/// Reads one frame header and payload.
 pub fn readFrame(r: Raw, loop: *iris.Loop, payload: []u8) !frame.Header {
     var h: [4]u8 = undefined;
     try r.readExact(loop, &h);
@@ -123,7 +121,6 @@ pub var on_event: *const fn (*iris.Loop, iris.Event) void = ignore;
 
 fn ignore(_: *iris.Loop, _: iris.Event) void {}
 
-/// One loop iteration.
 pub fn drive(loop: *iris.Loop) void {
     loop.poll(1);
     while (loop.next()) |ev| on_event(loop, ev);

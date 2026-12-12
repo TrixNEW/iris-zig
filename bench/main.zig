@@ -1,15 +1,11 @@
-//! Iris benchmarks: throughput, open-loop latency and connection setup for
-//! Unix, TCP and TCP+mTLS, against raw-socket baselines with the same
-//! framing. Run with `zig build bench -Doptimize=ReleaseFast [-- args]`:
+//! Throughput, open-loop latency and connection-setup benchmarks for Unix,
+//! TCP and TCP+mTLS, against raw-socket baselines. See docs/benchmarks.md.
 //!
-//!   --quick      shorter runs
-//!   <filter>     only scenarios whose name contains it, e.g. "latency tls"
+//!   zig build bench -Doptimize=ReleaseFast [-- --quick] [filter]
 //!
-//! Sender and receiver are separate loops on separate threads in one
-//! process, so one-way latency uses a single monotonic clock. Latency runs
-//! are open-loop: message i is due at start + i/rate and its latency is
-//! measured from that time, so a stalled sender is not hidden by sending
-//! later (no coordinated omission). See docs/benchmarks.md.
+//! Sender and receiver are separate loops in one process, sharing a clock.
+//! Latency counts from each message's scheduled send time, so a stalled
+//! sender cannot hide delay.
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
@@ -91,7 +87,6 @@ const Histogram = struct {
         return (@as(usize, e) - 4) * sub + @as(usize, @intCast((v >> (e - 5)) - sub));
     }
 
-    /// Midpoint of a bucket.
     fn value(i: usize) u64 {
         if (i < sub) return i;
         const shift: u6 = @intCast(i / sub - 1);
@@ -261,7 +256,6 @@ const Env = struct {
         gpa.destroy(env);
     }
 
-    /// Opens `n` connections, a bounded number in flight at a time.
     fn connect(env: *Env, n: u32) !void {
         try env.conns.ensureTotalCapacity(gpa, n);
         var started: u32 = 0;

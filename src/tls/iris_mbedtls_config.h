@@ -1,16 +1,12 @@
 /* Mbed TLS configuration for Iris: TLS 1.3 only, mutual certificate
  * authentication, ephemeral (EC)DHE key exchange.
  *
- * Left out on purpose:
- * - TLS 1.2 and older: with no other version compiled in there is nothing to
- *   downgrade to.
- * - Session tickets, PSK and early data (0-RTT): no resumption state and no
- *   replayable application data.
- * - Middlebox compatibility mode: peers are Iris endpoints, not browsers.
+ * Left out on purpose: TLS 1.2 and older (nothing to downgrade to), session
+ * tickets, PSK and early data (no resumption state or replayable data), and
+ * middlebox compatibility mode (peers are Iris endpoints, not browsers).
  *
- * Randomness comes from the kernel (getrandom) through
- * mbedtls_psa_external_get_random in tls.zig, so no entropy or DRBG modules
- * are needed. */
+ * Randomness comes from getrandom through mbedtls_psa_external_get_random in
+ * tls.zig, so no entropy or DRBG modules are needed. */
 
 #define MBEDTLS_HAVE_ASM
 #define MBEDTLS_HAVE_TIME

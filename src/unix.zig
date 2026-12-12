@@ -1,12 +1,8 @@
-//! Unix domain socket paths and peer credential authorization.
+//! Unix socket binding and peer credential checks.
 //!
-//! A listener binds inside a directory it has opened and checked, through
-//! /proc/self/fd/<dir>/<name>, so swapping a path component for a symlink
-//! after the check cannot redirect the bind. A lock file next to the socket
-//! makes stale-socket cleanup safe across concurrent listener restarts. In
-//! a directory others can write to, the sticky bit is required, so the
-//! socket and lock file cannot be removed or swapped by them between a
-//! check and the unlink that follows it.
+//! Binding goes through the checked directory's /proc/self/fd path, so a
+//! symlink swapped in after the check cannot redirect it. A lock file
+//! serializes stale-socket cleanup. Shared directories need the sticky bit.
 
 const std = @import("std");
 const linux = std.os.linux;

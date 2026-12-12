@@ -1,5 +1,4 @@
-//! Iris: an authenticated, message-oriented transport over Unix domain
-//! sockets and mutual-TLS TCP. See README.md and docs/.
+//! Authenticated message transport over Unix sockets and mutual-TLS TCP.
 
 pub const Loop = @import("Loop.zig");
 pub const Conn = Loop.Conn;

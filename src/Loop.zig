@@ -1,12 +1,7 @@
-//! A single-threaded event loop owning listeners and connections.
-//!
-//! Every method except `wake` must be called from one thread at a time (the
-//! loop's owner); nothing is locked. Run one loop per core for parallelism
-//! and share listening sockets between loops (see `ListenOptions.endpoint`).
-//!
-//! The application drives the loop: `poll` waits for readiness, deadlines
-//! and the wakeup handle, and flushes queued sends; `next` then yields
-//! events until it returns null. Call `next` until null after every `poll`.
+//! Single-threaded event loop for listeners and connections. Only `wake` is
+//! thread-safe. Call `poll`, then `next` until it returns null. For
+//! parallelism run one loop per core and share sockets via
+//! `ListenOptions.endpoint`.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -22,14 +17,12 @@ const Loop = @This();
 
 /// A connection handle. Stale handles are detected, never reused.
 pub const Conn = enum(u64) { _ };
-/// A listener handle.
 pub const Listener = enum(u64) { _ };
 
 pub const Options = struct {
     /// Connections this loop holds at once, open or not. At the limit,
     /// listeners stop accepting until a connection closes.
     max_connections: u32 = 16384,
-    /// Accepted connections still in TLS handshake or preface exchange.
     max_handshakes: u32 = 1024,
     /// Of those, accepted over TCP from one source: an IPv4 address or an
     /// IPv6 /64 (IPv4-mapped addresses count as IPv4). Connections over the
@@ -38,9 +31,7 @@ pub const Options = struct {
     /// Events `next` returns per `poll`, bounding the work one iteration
     /// does before timers and new readiness are looked at again.
     max_events_per_poll: u32 = 4096,
-    /// Size of pooled buffers; larger messages get dedicated buffers.
     buffer_size: u32 = 16 << 10,
-    /// Idle pooled buffers kept for reuse.
     pooled_buffers: u32 = 1024,
     /// Bytes queued for sending across all connections before every send
     /// is refused with `error.WouldBlock`.
@@ -49,9 +40,7 @@ pub const Options = struct {
     /// Receive buffer memory across all connections. Connections that would
     /// exceed it stop reading until memory is released.
     max_receive_buffer_bytes: usize = 512 << 20,
-    /// How often deadlines and heartbeats are checked.
     sweep_interval_ms: u32 = 100,
-    /// Connections accepted per listener per `poll`.
     accept_batch: u32 = 64,
     /// TLS handshake steps per `poll`. Each can cost a millisecond of key
     /// exchange and signature work, so this bounds how long a burst of new
@@ -80,18 +69,15 @@ pub const ConnOptions = struct {
     idle_timeout_ms: u32 = 45_000,
     /// Send a ping when nothing arrived for this long; 0 disables.
     heartbeat_ms: u32 = 15_000,
-    /// Longest time a frame may take to arrive once it has started.
     frame_timeout_ms: u32 = 30_000,
     /// Close when queued data makes no progress for this long.
     write_timeout_ms: u32 = 30_000,
-    /// Longest graceful close before the connection is aborted.
     drain_timeout_ms: u32 = 5_000,
     tcp_nodelay: bool = true,
     /// TCP keepalive probe timing in seconds; idle 0 disables keepalive.
     tcp_keepalive_idle_s: u32 = 30,
     tcp_keepalive_interval_s: u32 = 10,
     tcp_keepalive_count: u32 = 3,
-    /// Kernel socket buffer sizes; 0 keeps the system default.
     send_buffer_bytes: u32 = 0,
     receive_buffer_bytes: u32 = 0,
 
@@ -112,7 +98,6 @@ pub const ConnOptions = struct {
     }
 };
 
-/// How peers are authenticated and authorized.
 pub const Security = union(enum) {
     /// Unix sockets: kernel-reported peer credentials checked against a policy.
     unix: unix.Policy,
@@ -125,7 +110,6 @@ pub const Security = union(enum) {
 };
 
 pub const Endpoint = union(enum) {
-    /// An absolute filesystem path.
     unix: []const u8,
     tcp: IpAddress,
     /// An already listening socket, e.g. another loop's (see
@@ -151,37 +135,27 @@ pub const ConnectOptions = struct {
     endpoint: Endpoint,
     security: Security,
     conn: ConnOptions = .{},
-    /// Initial user data reported with this connection's events.
     user: u64 = 0,
 };
 
 pub const CloseReason = enum(u8) {
-    /// We closed gracefully and the peer confirmed.
     local = 0,
-    /// The peer closed gracefully.
     peer = 1,
-    /// Closed immediately by `close(.abort)` or `deinit`.
     aborted = 2,
-    /// The stream ended without a close frame.
     peer_eof = 3,
-    /// The peer reset the connection.
     reset = 4,
     io_error = 5,
     connect_failed = 6,
-    /// TLS failure, including certificate verification.
     handshake_failed = 7,
     /// Authenticated, but refused by the authorization policy.
     unauthorized = 8,
-    /// Malformed or unexpected input from the peer.
     protocol_error = 9,
-    /// The peer sent a message over the negotiated limit.
     message_too_large = 10,
     handshake_timeout = 11,
     idle_timeout = 12,
     frame_timeout = 13,
     write_timeout = 14,
     drain_timeout = 15,
-    /// No common protocol version.
     version_mismatch = 16,
     out_of_memory = 17,
 };
@@ -194,13 +168,11 @@ pub const CloseReason = enum(u8) {
 /// application; messages after `transmitted` never left this process; the
 /// fate of those in between is unknown.
 pub const Delivery = extern struct {
-    /// Messages accepted by `send`.
     accepted: u64 = 0,
     /// Messages fully handed to the kernel (or to TLS for encryption).
     transmitted: u64 = 0,
     /// Messages the peer application consumed, as reported by the peer.
     acknowledged: u64 = 0,
-    /// Messages delivered to this application.
     received: u64 = 0,
 };
 
@@ -243,7 +215,6 @@ pub const Stats = extern struct {
     buffer_bytes: u64 = 0,
     polls: u64 = 0,
     wakeups: u64 = 0,
-    /// Accepted connections closed by `max_handshakes_per_source`.
     source_limited: u64 = 0,
 };
 
@@ -305,7 +276,6 @@ const Connection = struct {
 
     rx: Buffer = .{},
     tx: Buffer = .{},
-    /// Extension frame bytes still to be discarded.
     rx_skip: u32 = 0,
     /// While starved: the receive buffer growth it waits for.
     rx_need: usize = 0,
@@ -320,7 +290,6 @@ const Connection = struct {
     tx_frame_data: bool = false,
     /// Plaintext length of a TLS write that must be retried unchanged.
     tls_inflight: u32 = 0,
-    /// Largest DATA payload the peer accepts.
     peer_max: u32 = 0,
 
     readable: bool = false,
@@ -430,7 +399,6 @@ const frame_work_per_turn = 64;
 /// Unacknowledged deliveries that trigger an ACK at the next flush; fewer
 /// are acknowledged at the next sweep or close.
 const ack_batch = 32;
-/// A quiet connection reports consumed messages at most this often.
 const ack_interval_ns = std.time.ns_per_s;
 /// PONGs and ACKs are not queued past this many control bytes waiting to be
 /// written, so a peer that sends PINGs (or messages) but reads little cannot
@@ -439,7 +407,6 @@ const ack_interval_ns = std.time.ns_per_s;
 const max_control_queued = 4096;
 /// Below this a copy is cheaper than a system call per message.
 const direct_send_min = 16 << 10;
-/// Pause before retrying accept after descriptor or memory exhaustion.
 const accept_backoff_ns = 100 * std.time.ns_per_ms;
 /// Sweep work per `poll`: checking a connection costs 1; queueing a frame
 /// or failing a connection costs `sweep_write_cost`. A pass that runs out
@@ -463,7 +430,6 @@ ready: List("ready") = .{},
 dirty: List("dirty") = .{},
 blocked: List("blocked") = .{},
 starved: List("starved") = .{},
-/// Handshakes waiting for the next poll's handshake budget.
 deferred: List("deferred") = .{},
 reap: List("reap") = .{},
 active: ?*Connection = null,
@@ -475,15 +441,12 @@ budget: u32 = 0,
 handshake_budget: u32 = 0,
 now: i64,
 next_sweep: i64 = std.math.maxInt(i64),
-/// Next slot of the sweep pass in progress.
 sweep_cursor: ?usize = null,
 handshaking: u32 = 0,
-/// Handshaking TCP connections per source.
 sources: std.HashMapUnmanaged(Source, u32, SourceContext, std.hash_map.default_max_load_percentage) = .empty,
 source_ctx: SourceContext,
 connections: u32 = 0,
 rx_bytes: usize = 0,
-/// Receive memory held by starved connections.
 rx_starved: usize = 0,
 /// Receive memory set aside for connections woken from the starved queue.
 rx_reserved: usize = 0,
@@ -814,7 +777,6 @@ pub fn listenerFd(loop: *Loop, handle: Listener) ?sys.fd_t {
     return l.fd;
 }
 
-/// The bound TCP address, e.g. to learn the port after binding port 0.
 pub fn listenerAddress(loop: *Loop, handle: Listener) ?IpAddress {
     const l = loop.listenerState(handle) orelse return null;
     if (l.transport != .tcp) return null;
@@ -917,10 +879,8 @@ pub const ConnectError = error{
     OutOfMemory,
     SystemResources,
     ConnectionRefused,
-    /// The Unix socket path does not exist.
     NotFound,
     AccessDenied,
-    /// The Unix socket's owner is not allowed by the policy.
     Unauthorized,
     NetworkUnreachable,
     AddressUnavailable,
@@ -1078,7 +1038,6 @@ fn newSession(loop: *Loop, c: *Connection, ctx: *tls.Context) Allocator.Error!*t
     return s;
 }
 
-/// Registers the socket and starts TLS or the preface exchange.
 fn startSession(loop: *Loop, c: *Connection, security: Security) Allocator.Error!void {
     if (c.transport == .tcp and c.listener != null) applyTcpOptions(c.fd, c.opts);
     if (security == .tls) {
@@ -1140,7 +1099,6 @@ fn destroy(loop: *Loop, c: *Connection) void {
     if (loop.listeners_paused) loop.resumeListeners();
 }
 
-/// Ends an accepted connection's handshake accounting.
 fn endHandshake(loop: *Loop, c: *Connection) void {
     loop.handshaking -= 1;
     const key = c.source orelse return;
@@ -1241,13 +1199,9 @@ fn startClose(loop: *Loop, c: *Connection, code: frame.CloseCode) void {
 }
 
 pub const SendError = error{
-    /// Not a live connection.
     InvalidHandle,
-    /// Not yet opened.
     NotOpen,
-    /// Closing or closed; nothing more can be sent.
     Closed,
-    /// Over the peer's limit; never accepted.
     MessageTooLarge,
     /// The send queue is full. Retry after a `writable` event.
     WouldBlock,
@@ -1334,7 +1288,6 @@ fn sendDirect(loop: *Loop, c: *Connection, data: []const u8) SendError!u64 {
     return c.delivery.accepted;
 }
 
-/// Writes queued data now instead of at the next `poll`.
 pub fn flush(loop: *Loop) void {
     // Progress is timed from now, not from the last poll.
     loop.now = sys.now();
@@ -1380,13 +1333,11 @@ pub fn delivery(loop: *Loop, handle: Conn) ?Delivery {
     return c.delivery;
 }
 
-/// Bytes queued for sending on the connection.
 pub fn queued(loop: *Loop, handle: Conn) ?u32 {
     const c = loop.conn(handle) orelse return null;
     return c.tx.len();
 }
 
-/// The authenticated peer, once the connection is open.
 pub fn peer(loop: *Loop, handle: Conn) ?Peer {
     const c = loop.conn(handle) orelse return null;
     if (c.state != .open and c.state != .closing) return null;
@@ -1468,7 +1419,6 @@ fn dispatch(loop: *Loop, ev: linux.epoll_event) void {
             switch (c.state) {
                 .connecting, .handshake => loop.ready.push(c),
                 .preface, .open, .closing => {
-                    // Starved connections are woken in turn by wakeStarved.
                     if (readable and !c.paused and !c.starved.linked) loop.ready.push(c);
                     if (writable and (c.tx.len() > 0 or c.state == .closing)) loop.dirty.push(c);
                 },
@@ -1478,7 +1428,6 @@ fn dispatch(loop: *Loop, ev: linux.epoll_event) void {
     }
 }
 
-/// Consumes what the last `next` returned.
 fn retire(loop: *Loop) void {
     if (loop.current) |cur| {
         loop.current = null;
@@ -1551,15 +1500,12 @@ fn wakeStarved(loop: *Loop) void {
         loop.unstarve(c);
         c.rx_reserved = c.rx_need;
         loop.rx_reserved += c.rx_need;
-        // Waiting for memory says nothing about the peer.
         c.last_rx = loop.now;
         if (c.partial_since != 0) c.partial_since = loop.now;
         loop.ready.push(c);
     }
 }
 
-/// Returns the next event, or null when there is nothing more until the
-/// next `poll`.
 pub fn next(loop: *Loop) ?Event {
     loop.retire();
     while (true) {
@@ -1801,7 +1747,6 @@ fn frames(loop: *Loop, c: *Connection) ?Event {
     }
 }
 
-/// Reads into `c.rx`, making room for a frame of `want` total bytes.
 fn fill(loop: *Loop, c: *Connection, want: u32) Fill {
     if (!c.readable and !(c.session != null and c.session.?.pending())) return .wait;
     const target = @max(want, @min(loop.pool.chunk, frame.header_len + c.opts.max_message));
@@ -2001,7 +1946,6 @@ fn write(loop: *Loop, c: *Connection) ?u32 {
     }
 }
 
-/// Drops `n` written bytes from `tx`, counting completed DATA frames.
 fn consumeTx(loop: *Loop, c: *Connection, n: u32) void {
     var left = n;
     var pos: u32 = 0;
@@ -2076,7 +2020,6 @@ fn startSweep(loop: *Loop) void {
     loop.wakeStarved();
 }
 
-/// Continues the pass in progress within the per-poll budget.
 fn readDeadline(c: *const Connection, now: i64) ?CloseReason {
     const ms = std.time.ns_per_ms;
     switch (c.state) {

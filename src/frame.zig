@@ -1,23 +1,8 @@
-//! Iris wire format, version 1. All integers are big-endian.
+//! Wire format, version 1, big-endian. See docs/protocol.md.
 //!
-//! After the transport is established (and, for TCP, after the TLS 1.3
-//! handshake), each side sends a 12-byte preface without waiting for the
-//! other:
-//!
-//!     0  4  magic "IRIS"
-//!     4  1  lowest protocol version supported
-//!     5  1  highest protocol version supported
-//!     6  2  flags, zero in version 1; receivers ignore unknown bits
-//!     8  4  largest DATA payload this side accepts (1 ..= max_payload)
-//!
-//! Both sides then use min(max_a, max_b), which must be at least
-//! max(min_a, min_b). Every later byte belongs to a frame:
-//!
-//!     0  1  type
-//!     1  3  payload length
-//!     4  n  payload
-//!
-//! See docs/protocol.md for frame semantics.
+//! Preface, sent by both sides without waiting (12 bytes):
+//!   magic "IRIS", min version u8, max version u8, flags u16, max payload u32
+//! Frame: type u8, payload length u24, payload.
 
 const std = @import("std");
 
@@ -69,7 +54,6 @@ pub const Header = struct {
 pub const Error = error{
     /// A type below 0x80 that this version does not define.
     UnknownFrameType,
-    /// DATA longer than the negotiated limit.
     FrameTooLarge,
     /// A control frame whose payload length is not the one its type requires.
     InvalidControlFrame,

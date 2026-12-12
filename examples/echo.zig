@@ -1,7 +1,5 @@
-//! Mutual-TLS echo over loopback: one loop runs a listener and a client,
-//! the server side echoes every message, and the client verifies each reply.
-//! Real deployments load PEM files instead of issuing development
-//! certificates in-process, and run each side in its own process.
+//! Mutual-TLS echo over loopback on one loop. Real deployments load PEM
+//! files and run each side in its own process.
 const std = @import("std");
 const iris = @import("iris");
 const devcert = iris.tls.devcert;

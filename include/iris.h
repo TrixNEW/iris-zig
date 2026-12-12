@@ -1,24 +1,20 @@
 /* Iris C API.
  *
- * Compatibility: IRIS_ABI_VERSION changes only on incompatible changes.
- * Option structs start with `struct_size`; set it to sizeof the struct you
- * compiled against, and zero every field you do not set (zero selects the
- * default). Libraries accept structs from older headers of the same ABI
- * version, and from newer headers if every field they do not know is zero.
- * Event, peer and delivery layouts are fixed for an ABI version.
+ * ABI: IRIS_ABI_VERSION changes only on incompatible changes. Option structs
+ * start with `struct_size`; set it to sizeof the struct you compiled against
+ * and zero every field you do not set. Libraries accept structs from older
+ * headers, and from newer ones if the fields they do not know are zero.
+ * Event, peer and delivery layouts are fixed per ABI version.
  *
- * Threading: a loop and everything created through it belong to the thread
- * that calls into it; calls must not overlap. Only iris_wake may be called
- * concurrently, from any thread. Distinct loops are independent.
+ * Threading: a loop and everything created through it belong to one thread
+ * at a time. Only iris_wake may be called concurrently. Distinct loops are
+ * independent.
  *
- * Handles: connections and listeners are 64-bit handles, never 0. A handle
- * repeats only after its slot has been reused 2^32 times. Using a stale
- * handle returns IRIS_E_INVALID_HANDLE.
+ * Handles are 64-bit and never 0. A stale handle returns
+ * IRIS_E_INVALID_HANDLE; a handle repeats only after 2^32 reuses of its slot.
  *
- * Errors: functions return IRIS_OK (0) or a negative iris_status. Invalid
- * arguments (NULL pointers, bad lengths) are rejected, never dereferenced.
- * Nothing unwinds across this API.
- */
+ * Functions return IRIS_OK (0) or a negative iris_status. Invalid arguments
+ * are rejected, never dereferenced. Nothing unwinds across this API. */
 #ifndef IRIS_H
 #define IRIS_H
 
@@ -97,7 +93,6 @@ void iris_wake(iris_loop *loop);
  * longest wait before iris_poll is needed (-1: none). */
 int iris_loop_fd(const iris_loop *loop);
 int32_t iris_loop_timeout_ms(const iris_loop *loop);
-/* Writes queued messages now instead of at the next iris_poll. */
 void iris_flush(iris_loop *loop);
 /* Starts a graceful close of everything and stops listeners. */
 void iris_shutdown(iris_loop *loop);
@@ -230,7 +225,6 @@ int iris_send(iris_loop *loop, iris_conn conn, const void *data, size_t len, uin
 int iris_close(iris_loop *loop, iris_conn conn, int mode);
 int iris_set_paused(iris_loop *loop, iris_conn conn, int paused);
 int iris_set_user(iris_loop *loop, iris_conn conn, uint64_t user);
-/* Bytes queued for sending. */
 int iris_queued(iris_loop *loop, iris_conn conn, uint32_t *out);
 
 typedef struct iris_delivery {

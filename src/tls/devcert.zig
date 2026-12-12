@@ -1,5 +1,5 @@
-//! Throwaway ECDSA P-256 certificates for tests, examples and benchmarks.
-//! Not for production: keys live in memory only and nothing is persisted.
+//! Throwaway in-memory ECDSA P-256 certificates for tests, examples and benchmarks.
+//! Not for production.
 
 const std = @import("std");
 const c = @import("mbedtls");

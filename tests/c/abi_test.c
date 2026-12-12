@@ -1,5 +1,4 @@
-/* Exercises the C ABI end to end: Unix and plaintext TCP connections,
- * events, delivery accounting, peer info and argument validation. */
+/* C ABI end-to-end test. */
 #define _GNU_SOURCE
 #include <iris.h>
 

@@ -1,6 +1,4 @@
-//! A linear byte queue: bytes are appended at `tail` and consumed from
-//! `head`. Storage comes from a `Pool` and goes back to it once the queue is
-//! empty, so idle connections hold no buffer memory.
+//! Linear byte queue over pooled storage, returned to the pool when empty.
 
 const std = @import("std");
 const Buffer = @This();
@@ -60,14 +58,12 @@ pub fn append(b: *Buffer, pool: *Pool, bytes: []const u8) error{OutOfMemory}!voi
     b.tail += @intCast(bytes.len);
 }
 
-/// Returns the storage to the pool if nothing is queued.
 pub fn release(b: *Buffer, pool: *Pool) void {
     if (b.len() != 0) return;
     pool.put(b.mem);
     b.* = .{};
 }
 
-/// Returns the storage to the pool, discarding queued bytes.
 pub fn free(b: *Buffer, pool: *Pool) void {
     pool.put(b.mem);
     b.* = .{};

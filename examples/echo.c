@@ -1,6 +1,4 @@
-/* Unix-socket echo through the C ABI: one loop runs a listener and a
- * client, the server side echoes every message, and the client verifies
- * each reply. Real deployments run each side in its own process. */
+/* Unix-socket echo through the C ABI: client and server on one loop. */
 #define _GNU_SOURCE
 #include <iris.h>
 

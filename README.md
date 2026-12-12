@@ -1,26 +1,68 @@
-# Iris
+<h1 align="center">Iris</h1>
 
-Iris is a lightweight, message-oriented transport library for communication between backend services. It provides authenticated connections, bounded resource usage, explicit backpressure, and application-level delivery accounting.
+<p align="center">
+  <a href="https://ziglang.org/"><img src="https://img.shields.io/badge/Zig-0.17.0-F7A41D?logo=zig&amp;logoColor=white" alt="Zig 0.17.0"></a>
+  <img src="https://img.shields.io/badge/Platform-Linux-blue?logo=linux&amp;logoColor=white" alt="Linux">
+  <img src="https://img.shields.io/badge/TLS-1.3-2EA44F" alt="TLS 1.3">
+  <img src="https://img.shields.io/badge/ABI-C-555555?logo=c" alt="C ABI">
+</p>
 
-Written in Zig for Linux, Iris uses a non-blocking, epoll-based event loop and exposes a native Zig API and C ABI.
+<p align="center"><em>A high-performance, message-oriented transport library for Zig.</em></p>
+
+<p align="center">
+  <strong><a href="#installation">Installation</a> &middot; <a href="#quick-start">Quick Start</a> &middot; <a href="#performance">Performance</a> &middot; <a href="#documentation">Documentation</a></strong>
+</p>
+
+
+---
+
+Iris is a lightweight transport library for communication between backend services over Unix domain sockets and mutually authenticated TLS connections.
+
+Built on Linux's `epoll`, Iris provides asynchronous message delivery, explicit backpressure, bounded resource usage, and application-level delivery accounting through a native Zig API and C ABI.
 
 ## Features
 
-- Unix domain sockets with UID/GID-based peer authorization.
-- TCP with mutual TLS 1.3 and certificate-name or public-key pin authorization.
-- Versioned binary protocol shared across transports.
-- Bounded send and receive queues with explicit backpressure.
-- Per-connection delivery accounting and graceful shutdown.
-- Configurable deadlines, heartbeats, and resource limits.
-- Standalone and embedded event loops.
-- Static and shared C libraries.
+- **Transport:** Unix domain sockets and TCP with mutual TLS 1.3.
+- **Authentication:** Kernel peer credentials, certificate-name authorization, and public-key pinning.
+- **Event-driven I/O:** Non-blocking event loop with standalone, worker, and embedded modes.
+- **Backpressure:** Bounded per-connection and loop-wide queues with writable notifications.
+- **Delivery accounting:** Track accepted, transmitted, acknowledged, and received messages.
+- **Connection management:** Heartbeats, configurable deadlines, and graceful shutdown.
+- **Resource management:** Bounded handshakes, fair scheduling, and configurable memory limits.
+- **C interoperability:** Static and shared libraries with a C ABI.
 
-## Requirements
+## Supported Platforms
 
-- Linux
-- Zig 0.17.0
+Iris requires **Zig 0.17.0** and Linux.
 
-## Build
+| Target | Validation |
+| --- | --- |
+| `x86_64-linux-gnu` | Runtime tested |
+| `x86_64-linux-musl` | Runtime tested |
+| `aarch64-linux-musl` | QEMU tested |
+| `aarch64-linux-gnu` | Cross-compiled |
+
+## Installation
+
+### Zig Dependency
+
+```sh
+zig fetch --save <repository-url>
+```
+
+Add Iris to your `build.zig`:
+
+```zig
+const iris = b.dependency("iris", .{
+    .target = target,
+    .optimize = optimize,
+});
+
+exe.root_module.addImport("iris", iris.module("iris"));
+```
+
+<details>
+<summary><strong>Build from Source</strong></summary>
 
 ```sh
 zig build -Doptimize=ReleaseFast
@@ -28,23 +70,23 @@ zig build -Doptimize=ReleaseFast
 
 Build artifacts:
 
-- `zig-out/lib/libiris.a`
-- `zig-out/lib/libiris.so`
-- `zig-out/include/iris.h`
+| Artifact | Path |
+| --- | --- |
+| Static library | `zig-out/lib/libiris.a` |
+| Shared library | `zig-out/lib/libiris.so` |
+| C header | `zig-out/include/iris.h` |
 
-### Zig dependency
+Cross-compilation:
 
 ```sh
-zig fetch --save <url>
+zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast
 ```
 
-Add the module to your build configuration:
+</details>
 
-```zig
-b.dependency("iris", .{}).module("iris")
-```
+## Quick Start
 
-## Example
+A minimal echo server over a Unix domain socket:
 
 ```zig
 const loop = try iris.Loop.init(gpa, .{});
@@ -57,6 +99,7 @@ _ = try loop.listen(.{
 
 while (true) {
     loop.poll(-1);
+
     while (loop.next()) |event| switch (event) {
         .message => |m| _ = loop.send(m.conn, m.data) catch 0,
         else => {},
@@ -64,55 +107,80 @@ while (true) {
 }
 ```
 
-This example listens on a Unix socket and echoes incoming messages. Production applications must handle `error.WouldBlock` and retry on `.writable`.
+Production applications should handle `error.WouldBlock`, retain pending messages, and retry on `.writable`.
 
 Complete examples:
 
-- [echo.zig](examples/echo.zig) — Zig with mutual TLS.
-- [echo.c](examples/echo.c) — C ABI with Unix sockets.
+- [Zig — Mutual TLS](examples/echo.zig)
+- [C — Unix domain sockets](examples/echo.c)
+
+## Performance
+
+Throughput measured over WSL2 loopback using 64 KiB messages, reported as three-run medians.
+
+| Transport | Throughput |
+| --- | ---: |
+| Raw TCP (batched) | 3,362 MiB/s |
+| Iris TCP | **1,287 MiB/s** |
+| Iris TLS | **192 MiB/s** |
+| rtc-zig (reliable) | 103 MiB/s |
+
+These transports differ in protocol overhead, batching, and delivery semantics. Results are workload-specific; native Linux benchmarks remain pending.
+
+Run the benchmarks:
+
+```sh
+zig build bench -Doptimize=ReleaseFast
+```
+
+See [benchmarks.md](docs/benchmarks.md) for methodology, latency measurements, load tests, and soak results.
+
+## Documentation
+
+| Document | Description |
+| --- | --- |
+| [Architecture](docs/architecture.md) | Event loop, concurrency, and ownership |
+| [API Reference](docs/api.md) | Zig API and C ABI |
+| [Protocol](docs/protocol.md) | Wire format and delivery semantics |
+| [Security](docs/security.md) | Authentication, threat model, and limitations |
+| [Deployment](docs/deployment.md) | Configuration and deployment |
+| [Benchmarks](docs/benchmarks.md) | Performance and verification |
 
 ## Development
 
 ```sh
 zig build test
-zig build test -Dsanitize-thread=true
 zig build examples
 zig build interop
-zig build bench -Doptimize=ReleaseFast
+```
+
+<details>
+<summary><strong>Additional Verification</strong></summary>
+
+```sh
+zig build test -Doptimize=ReleaseSafe
+zig build test -Doptimize=ReleaseFast
+zig build test -Dsanitize-thread=true
 zig build fuzz -Doptimize=ReleaseSafe --fuzz
 ```
 
-The test suite covers framing, partial I/O, backpressure, concurrency, deadlines, authentication, resource limits, and C ABI interoperability.
+The test suite covers framing, partial I/O, backpressure, authentication, deadlines, concurrency, resource exhaustion, and C ABI interoperability.
 
-## Documentation
-
-| Document | Description |
-|---|---|
-| [Architecture](docs/architecture.md) | Event loop, ownership, and concurrency |
-| [API](docs/api.md) | Zig API and C ABI |
-| [Protocol](docs/protocol.md) | Wire format and delivery semantics |
-| [Security](docs/security.md) | Threat model and security guarantees |
-| [Deployment](docs/deployment.md) | Configuration and deployment |
-| [Benchmarks](docs/benchmarks.md) | Performance and methodology |
-
-## Platform support
-
-| Target | Validation |
-|---|---|
-| x86_64-linux-gnu | Runtime tested |
-| x86_64-linux-musl | Runtime tested |
-| aarch64-linux-musl | QEMU tested |
-| aarch64-linux-gnu | Cross-compiled |
-
-Native Linux release validation, physical AArch64 testing, and remote CI verification remain pending.
+</details>
 
 ## Limitations
 
-- Currently only supports Linux (Planned to expand support in the futher).
-- The Mbed TLS backend does not support TLS 1.3 KeyUpdate. Connections close when cryptographic usage limits are reached and must be reestablished.
-- Delivery accounting is scoped to a single connection. Exactly-once delivery across reconnects requires application-level deduplication.
+- Linux only.
+- The Mbed TLS backend does not support TLS 1.3 KeyUpdate. Connections are closed when cryptographic usage limits are reached or a peer requests KeyUpdate.
+- Delivery accounting is connection-scoped. Applications requiring exactly-once delivery across reconnects must implement replay handling and deduplication.
 
-Additional constraints are documented in [Security](docs/security.md) and [Deployment](docs/deployment.md).
+Native Linux release validation, physical ARM testing, and remote CI verification remain pending.
+
+See [Security](docs/security.md) and [Deployment](docs/deployment.md) for additional operational constraints.
+
+## Contributing
+
+Bug reports and pull requests are welcome. Changes should include relevant tests and preserve protocol correctness, resource bounds, and performance.
 
 ## License
 

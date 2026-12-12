@@ -1,5 +1,4 @@
-//! The C ABI declared in include/iris.h. Types come from the translated
-//! header, so the two cannot drift apart.
+//! C ABI for include/iris.h, built on the translated header's types.
 
 const std = @import("std");
 const iris = @import("iris");

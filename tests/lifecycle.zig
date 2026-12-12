@@ -1,5 +1,4 @@
-//! Connection lifecycle, backpressure, limits and resource cleanup between
-//! two Iris endpoints.
+//! Connection lifecycle, backpressure, limits and cleanup.
 
 const std = @import("std");
 const linux = std.os.linux;

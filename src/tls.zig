@@ -1,6 +1,5 @@
-//! Mutual TLS 1.3 over Mbed TLS. Both sides present certificates that must
-//! chain to the configured trust roots, and an explicit authorization policy
-//! then decides whether the verified identity may open a session.
+//! Mutual TLS 1.3 over Mbed TLS. Verified peers still need an explicit
+//! authorization policy match to open a session.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -189,7 +188,6 @@ pub const Context = struct {
         ctx.gpa.destroy(ctx);
     }
 
-    /// Applies the authorization policy to a verified peer certificate.
     fn authorize(ctx: *const Context, crt: *const c.mbedtls_x509_crt, peer: *Peer) bool {
         const a = &ctx.authorization;
         std.crypto.hash.sha2.Sha256.hash(crt.pk_raw.p[0..crt.pk_raw.len], &peer.spki_sha256, .{});

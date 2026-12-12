@@ -1,6 +1,6 @@
-//! Arbitrary bytes through a real loop, and randomized fragmentation.
-//! `zig build fuzz -Doptimize=ReleaseSafe --fuzz` explores the fuzz target
-//! with coverage guidance; plain test runs replay its corpus.
+//! Arbitrary bytes and random fragmentation through a real loop.
+//! `zig build fuzz -Doptimize=ReleaseSafe --fuzz` explores with coverage
+//! guidance; plain test runs replay the corpus.
 
 const std = @import("std");
 const linux = std.os.linux;

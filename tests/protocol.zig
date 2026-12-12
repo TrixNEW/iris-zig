@@ -1,4 +1,4 @@
-//! Hostile and unusual peers against a listening loop, over raw sockets.
+//! Hostile and unusual peers over raw sockets.
 
 const std = @import("std");
 const iris = @import("iris");
