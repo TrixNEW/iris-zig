@@ -150,31 +150,32 @@ const Sink = struct {
             const stamp = std.mem.readInt(u64, data[0..8], .little);
             if (stamp >= s.record_from.load(.monotonic)) s.hist.record(t -| stamp);
         }
+        s.last_ns.store(t, .monotonic);
         s.messages.store(s.messages.raw + 1, .release);
-        s.last_ns.store(t, .release);
     }
 };
 
 const Pki = struct {
-    ca: *devcert.Authority,
     server: *iris.tls.Context,
     client: *iris.tls.Context,
 
     fn init() !Pki {
         const ca = try devcert.Authority.init(gpa, "bench ca");
+        defer ca.deinit(gpa);
         const s = try ca.issue(gpa, .{ .subject = "CN=server", .dns = &.{"server.bench"} });
         defer s.deinit(gpa);
         const c = try ca.issue(gpa, .{ .subject = "CN=client", .uris = &.{"spiffe://bench/client"} });
         defer c.deinit(gpa);
+        const server = try iris.tls.Context.create(gpa, .{
+            .role = .server,
+            .ca_pem = ca.pem.cert,
+            .cert_pem = s.cert,
+            .key_pem = s.key,
+            .authorization = .{ .names = &.{"spiffe://bench/client"} },
+        });
+        errdefer server.release();
         return .{
-            .ca = ca,
-            .server = try iris.tls.Context.create(gpa, .{
-                .role = .server,
-                .ca_pem = ca.pem.cert,
-                .cert_pem = s.cert,
-                .key_pem = s.key,
-                .authorization = .{ .names = &.{"spiffe://bench/client"} },
-            }),
+            .server = server,
             .client = try iris.tls.Context.create(gpa, .{
                 .role = .client,
                 .ca_pem = ca.pem.cert,
@@ -447,6 +448,10 @@ const Raw = struct {
         const r = try gpa.create(Raw);
         errdefer gpa.destroy(r);
         r.* = .{ .sink = .{ .latency = latency }, .listen_fd = -1, .client_fd = -1, .thread = undefined };
+        errdefer {
+            if (r.client_fd >= 0) _ = linux.close(r.client_fd);
+            if (r.listen_fd >= 0) _ = linux.close(r.listen_fd);
+        }
         if (t == .raw_unix) {
             var addr: linux.sockaddr.un = .{ .path = @splat(0) };
             const path = try std.fmt.bufPrint(&addr.path, "{s}/raw.sock", .{dir});
@@ -665,6 +670,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         _ = linux.unlinkat(linux.AT.FDCWD, dir, linux.AT.REMOVEDIR);
     }
     pki = try Pki.init();
+    defer pki.server.release();
+    defer pki.client.release();
     if (soak_s) |seconds| return soak(seconds);
 
     const all = [_]Transport{ .raw_unix, .raw_tcp, .unix, .tcp, .tls };
@@ -772,8 +779,11 @@ fn soak(seconds: u64) !void {
     defer gpa.free(msg);
     @memset(msg, 0x5a);
 
-    var sides: [2]Soak = .{ .{ .env = try Env.create(.unix, false) }, .{ .env = try Env.create(.tls, false) } };
-    defer for (sides) |s| s.env.destroy();
+    const plain = try Env.create(.unix, false);
+    defer plain.destroy();
+    const secure = try Env.create(.tls, false);
+    defer secure.destroy();
+    var sides: [2]Soak = .{ .{ .env = plain }, .{ .env = secure } };
     for (sides) |s| try s.env.connect(n);
 
     var rss: std.ArrayList(u64) = .empty;
