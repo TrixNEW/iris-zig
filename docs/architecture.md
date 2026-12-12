@@ -141,12 +141,21 @@ Each connection has a send queue with a high and a low watermark
   reached every `send` is refused, and connections refused for that reason
   get `writable` once the loop-wide total has drained to half.
 - Receive buffers are bounded per connection by the largest message plus a
-  header, and across the loop by `max_receive_buffer_bytes`; a connection
-  that would exceed it stops reading until memory is released.
+  header, and across the loop by `max_receive_buffer_bytes`. A connection
+  whose buffer would push the total over it stops reading and waits in a
+  first-come, first-served queue. Released memory wakes only the waiters
+  whose need fits, and is set aside for them until they read; meanwhile
+  other connections queue behind them, and connections that have a buffer
+  read no further than the frame in progress, so buffers are handed over
+  at frame boundaries instead of being held by busy peers. If waiting
+  connections hold all receive memory (so none would ever be released),
+  the first is let through anyway: the budget can be exceeded by one
+  buffer rather than deadlock.
 - `setPaused(conn, true)` stops delivering (and therefore reading) a
   connection's messages, letting TCP flow control push back on its peer.
-  The idle timeout does not apply while paused (the peer's traffic is
-  waiting unread) and restarts when the connection is resumed.
+  The idle and frame timeouts do not apply while a connection is paused or
+  waiting for receive memory (the peer's traffic is waiting unread); they
+  restart when it reads again.
 - A peer that stops reading cannot hold memory forever: if queued data
   makes no progress for `write_timeout_ms` the connection is closed.
 

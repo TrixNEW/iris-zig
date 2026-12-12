@@ -389,3 +389,73 @@ test "a peer whose input never runs out still hits its deadlines" {
     }
     try std.testing.expectEqual(@as(?iris.CloseReason, .drain_timeout), f.lastClose());
 }
+
+test "a frame cut short by pausing does not time out" {
+    const f = try Fixture.init(.{ .sweep_interval_ms = 10 }, .{ .frame_timeout_ms = 100 });
+    defer f.deinit();
+    echo = false;
+    const r = try f.open();
+    defer r.deinit();
+    while (seen.opened.items.len == 0) Raw.drive(f.loop);
+    const conn = seen.opened.items[0];
+    var buf: [4 + 100]u8 = undefined;
+    const bytes = Raw.frameBytes(&buf, .data, &@as([100]u8, @splat('x')));
+    try r.write(f.loop, bytes[0..50]);
+    const t0 = util.now();
+    while (util.now() - t0 < 30 * std.time.ns_per_ms) Raw.drive(f.loop);
+    f.loop.setPaused(conn, true);
+    const t1 = util.now();
+    while (util.now() - t1 < 300 * std.time.ns_per_ms) Raw.drive(f.loop);
+    try std.testing.expectEqual(@as(usize, 0), seen.closed.items.len);
+    f.loop.setPaused(conn, false);
+    try r.write(f.loop, bytes[50..]);
+    const deadline = util.now() + 3 * std.time.ns_per_s;
+    while (seen.messages.items.len == 0 and util.now() < deadline) Raw.drive(f.loop);
+    try std.testing.expectEqual(@as(usize, 1), seen.messages.items.len);
+    try std.testing.expectEqual(@as(usize, 100), seen.messages.items[0].data.len);
+    try std.testing.expectEqual(@as(usize, 0), seen.closed.items.len);
+}
+
+test "peers share a tight receive budget and all finish in order" {
+    const budget = 128 << 10;
+    const f = try Fixture.init(.{ .buffer_size = 16 << 10, .max_receive_buffer_bytes = budget }, .{ .max_message = 32 << 10 });
+    defer f.deinit();
+    echo = false;
+    const n_peers = 6;
+    const n_messages = 20;
+    var peers: [n_peers]Raw = undefined;
+    for (&peers) |*p| p.* = try f.open();
+    defer for (peers) |p| p.deinit();
+    while (seen.opened.items.len < n_peers) Raw.drive(f.loop);
+
+    // Six 30 KiB frames in flight need more than the budget.
+    const size = 30 << 10;
+    const buf = try gpa.alloc(u8, 4 + size);
+    defer gpa.free(buf);
+    var max_buffered: u64 = 0;
+    for (0..n_messages) |i| {
+        for (peers) |p| {
+            frame.writeHeader(buf[0..4], .data, size);
+            @memset(buf[4..], @intCast(i));
+            try p.write(f.loop, buf);
+            max_buffered = @max(max_buffered, f.loop.getStats().buffer_bytes);
+        }
+    }
+    const deadline = util.now() + 10 * std.time.ns_per_s;
+    while (seen.messages.items.len < n_peers * n_messages and util.now() < deadline) {
+        Raw.drive(f.loop);
+        max_buffered = @max(max_buffered, f.loop.getStats().buffer_bytes);
+    }
+    try std.testing.expectEqual(@as(usize, n_peers * n_messages), seen.messages.items.len);
+    try std.testing.expectEqual(@as(usize, 0), seen.closed.items.len);
+    for (seen.opened.items) |conn| {
+        var next: u8 = 0;
+        for (seen.messages.items) |m| if (m.conn == conn) {
+            try std.testing.expectEqual(next, m.data[0]);
+            next += 1;
+        };
+        try std.testing.expectEqual(@as(u8, n_messages), next);
+    }
+    // Pooled buffers include send queues (ACKs); allow one extra buffer.
+    try std.testing.expect(max_buffered <= budget + (64 << 10));
+}

@@ -306,6 +306,10 @@ const Connection = struct {
     tx: Buffer = .{},
     /// Extension frame bytes still to be discarded.
     rx_skip: u32 = 0,
+    /// While starved: the receive buffer growth it waits for.
+    rx_need: usize = 0,
+    /// Receive memory set aside for it when woken from the starved queue.
+    rx_reserved: usize = 0,
     /// Unframed bytes (the preface) at the front of `tx`.
     tx_prefix: u32 = 0,
     /// Bytes of the frame at the front of `tx` not yet written.
@@ -466,6 +470,10 @@ sources: std.HashMapUnmanaged(Source, u32, SourceContext, std.hash_map.default_m
 source_ctx: SourceContext,
 connections: u32 = 0,
 rx_bytes: usize = 0,
+/// Receive memory held by starved connections.
+rx_starved: usize = 0,
+/// Receive memory set aside for connections woken from the starved queue.
+rx_reserved: usize = 0,
 listeners_paused: bool = false,
 stats: Stats = .{},
 
@@ -1100,13 +1108,12 @@ fn destroy(loop: *Loop, c: *Connection) void {
     }
     loop.stats.send_queue_bytes -= c.tx.len();
     c.tx.free(&loop.pool);
-    const rx_size = c.rx.mem.len;
-    loop.rx_bytes -= rx_size;
+    loop.dropRxClaims(c);
+    loop.rx_bytes -= c.rx.mem.len;
     c.rx.free(&loop.pool);
     loop.ready.remove(c);
     loop.dirty.remove(c);
     loop.blocked.remove(c);
-    loop.starved.remove(c);
     loop.deferred.remove(c);
     loop.reap.remove(c);
     if (loop.active == c) loop.active = null;
@@ -1117,7 +1124,7 @@ fn destroy(loop: *Loop, c: *Connection) void {
     loop.release(c.handle);
     loop.connections -= 1;
     loop.gpa.destroy(c);
-    if (rx_size != 0) loop.wakeStarved();
+    loop.wakeStarved();
     if (loop.listeners_paused) loop.resumeListeners();
 }
 
@@ -1168,8 +1175,11 @@ fn fail(loop: *Loop, c: *Connection, reason: CloseReason) void {
     loop.ready.remove(c);
     loop.dirty.remove(c);
     loop.blocked.remove(c);
-    loop.starved.remove(c);
     loop.deferred.remove(c);
+    if (c.starved.linked or c.rx_reserved != 0) {
+        loop.dropRxClaims(c);
+        loop.wakeStarved();
+    }
     if (c.announced) {
         if (was_opened) loop.stats.closed += 1;
         loop.pushEvent(.{ .closed = .{
@@ -1276,9 +1286,16 @@ pub fn setPaused(loop: *Loop, handle: Conn, paused: bool) void {
     c.paused = paused;
     if (paused) {
         loop.ready.remove(c);
+        // A paused connection does not read, so it gives up its place in
+        // the queue for receive memory.
+        if (c.starved.linked or c.rx_reserved != 0) {
+            loop.dropRxClaims(c);
+            loop.wakeStarved();
+        }
     } else if (c.state != .closed) {
-        // Input waited unread; the idle clock restarts from here.
+        // Input waited unread; the idle and frame clocks restart from here.
         c.last_rx = loop.now;
+        if (c.partial_since != 0) c.partial_since = loop.now;
         loop.ready.push(c);
     }
 }
@@ -1380,7 +1397,8 @@ fn dispatch(loop: *Loop, ev: linux.epoll_event) void {
             switch (c.state) {
                 .connecting, .handshake => loop.ready.push(c),
                 .preface, .open, .closing => {
-                    if (readable and !c.paused) loop.ready.push(c);
+                    // Starved connections are woken in turn by wakeStarved.
+                    if (readable and !c.paused and !c.starved.linked) loop.ready.push(c);
                     if (writable and (c.tx.len() > 0 or c.state == .closing)) loop.dirty.push(c);
                 },
                 .closed => {},
@@ -1409,16 +1427,60 @@ fn releaseRx(loop: *Loop, c: *Connection) void {
     if (c.rx.len() != 0) return;
     const size = c.rx.mem.len;
     if (size == 0) return;
+    loop.unstarve(c);
     loop.rx_bytes -= size;
     c.rx.release(&loop.pool);
     loop.wakeStarved();
 }
 
-/// Lets connections waiting for receive memory try again, once there is
-/// room for at least one more buffer.
+/// Decides whether a connection may grow its receive buffer by `growth`
+/// bytes. Once memory runs short, connections wait in arrival order (see
+/// `wakeStarved`); one woken from the queue uses the memory set aside for it.
+fn admitRx(loop: *Loop, c: *Connection, growth: usize) bool {
+    const reserved = c.rx_reserved;
+    loop.dropRxClaims(c);
+    if (reserved >= growth) return true;
+    const fits = loop.rx_bytes + loop.rx_reserved + growth <= loop.options.max_receive_buffer_bytes;
+    if (fits and (reserved != 0 or loop.starved.head == null)) return true;
+    c.rx_need = growth;
+    loop.rx_starved += c.rx.mem.len;
+    loop.starved.push(c);
+    if (reserved != 0) loop.wakeStarved();
+    return false;
+}
+
+fn unstarve(loop: *Loop, c: *Connection) void {
+    if (!c.starved.linked) return;
+    loop.starved.remove(c);
+    loop.rx_starved -= c.rx.mem.len;
+}
+
+/// Gives up a connection's place in the queue for receive memory and any
+/// memory set aside for it. The caller wakes others if that freed room.
+fn dropRxClaims(loop: *Loop, c: *Connection) void {
+    loop.unstarve(c);
+    loop.rx_reserved -= c.rx_reserved;
+    c.rx_reserved = 0;
+}
+
+/// Wakes connections waiting for receive memory, first come first served,
+/// while the next one's need fits, and sets that memory aside for it. Only
+/// connections that can proceed are woken.
 fn wakeStarved(loop: *Loop) void {
-    if (loop.rx_bytes + loop.pool.chunk > loop.options.max_receive_buffer_bytes) return;
-    while (loop.starved.pop()) |s| loop.ready.push(s);
+    while (loop.starved.head) |c| {
+        // When starved connections hold all receive memory, nothing will be
+        // released for them: let the first exceed the budget, by at most
+        // one buffer, so receiving cannot deadlock.
+        const stuck = loop.rx_bytes == loop.rx_starved and loop.rx_reserved == 0;
+        if (!stuck and loop.rx_bytes + loop.rx_reserved + c.rx_need > loop.options.max_receive_buffer_bytes) return;
+        loop.unstarve(c);
+        c.rx_reserved = c.rx_need;
+        loop.rx_reserved += c.rx_need;
+        // Waiting for memory says nothing about the peer.
+        c.last_rx = loop.now;
+        if (c.partial_since != 0) c.partial_since = loop.now;
+        loop.ready.push(c);
+    }
 }
 
 /// Returns the next event, or null when there is nothing more until the
@@ -1467,6 +1529,11 @@ pub fn next(loop: *Loop) ?Event {
         }
         c.turn = 0;
         if (loop.active == c) loop.active = null;
+        // Woken for memory it did not read into: let the next one have it.
+        if (c.rx_reserved != 0) {
+            loop.dropRxClaims(c);
+            loop.wakeStarved();
+        }
     }
 }
 
@@ -1666,18 +1733,18 @@ fn fill(loop: *Loop, c: *Connection, want: u32) Fill {
     if (c.rx.mem.len - c.rx.head < target or c.rx.spare().len == 0) {
         const old = c.rx.mem.len;
         const new_size = loop.pool.sizeFor(@max(target, c.rx.len() + 1));
-        const grows = new_size > old;
-        if (grows and loop.rx_bytes - old + new_size > loop.options.max_receive_buffer_bytes) {
-            loop.starved.push(c);
-            return .starved;
-        }
+        if (new_size > old and !loop.admitRx(c, new_size - old)) return .starved;
         c.rx.reserve(&loop.pool, target -| c.rx.len()) catch {
             loop.fail(c, .out_of_memory);
             return .failed;
         };
         loop.rx_bytes = loop.rx_bytes - old + c.rx.mem.len;
     }
-    const spare = c.rx.spare();
+    var spare = c.rx.spare();
+    // While others wait for receive memory, read no further than the frame
+    // in progress, so this buffer empties once it is consumed and is
+    // released to them instead of being held for the next frame.
+    if (loop.starved.head != null and want > c.rx.len()) spare = spare[0..@min(spare.len, want - c.rx.len())];
     if (c.session) |s| {
         const r = s.read(spare) catch |err| {
             if (err == error.Closed) return .eof;
@@ -1909,6 +1976,8 @@ fn startSweep(loop: *Loop) void {
     loop.next_sweep = std.math.maxInt(i64);
     loop.sweep_cursor = 0;
     if (loop.listeners_paused) loop.resumeListeners();
+    // A safety net: every path that frees receive memory wakes waiters.
+    loop.wakeStarved();
 }
 
 /// Continues the pass in progress within the per-poll budget.
@@ -1961,16 +2030,18 @@ fn sweep(loop: *Loop) void {
                     loop.fail(c, .drain_timeout);
                     continue;
                 }
-                if (c.partial_since != 0 and now - c.partial_since >= @as(i64, c.opts.frame_timeout_ms) * ms) {
+                // A paused or starved connection is not read, so a frame
+                // that does not finish, or silence, says nothing about the
+                // peer. Their clocks restart when reading resumes.
+                const reading = !c.paused and !c.starved.linked;
+                if (reading and c.partial_since != 0 and now - c.partial_since >= @as(i64, c.opts.frame_timeout_ms) * ms) {
                     budget -|= sweep_write_cost;
                     loop.fail(c, .frame_timeout);
                     continue;
                 }
                 if (c.state == .open) {
                     const quiet = now - c.last_rx;
-                    // A paused connection is not read, so silence says
-                    // nothing about the peer.
-                    if (c.opts.idle_timeout_ms != 0 and !c.paused and quiet >= c.idleTimeoutNs()) {
+                    if (c.opts.idle_timeout_ms != 0 and reading and quiet >= c.idleTimeoutNs()) {
                         budget -|= sweep_write_cost;
                         loop.fail(c, .idle_timeout);
                         continue;
@@ -2006,4 +2077,96 @@ test "sources group IPv4 by address and IPv6 by /64" {
     try std.testing.expect(!std.meta.eql(sourceOf(try parse("2001:db8:1:2::1", 1)), sourceOf(try parse("2001:db8:1:3::1", 1))));
     // Native IPv6 never shares a key with an IPv4 address.
     try std.testing.expect(!std.meta.eql(sourceOf(try parse("::", 1)), sourceOf(try parse("0.0.0.0", 1))));
+}
+
+fn testConn() Connection {
+    return .{ .handle = 0, .fd = -1, .state = .open, .transport = .unix, .listener = null, .user = 0, .opts = .{}, .created = 0, .last_rx = 0, .last_tx = 0 };
+}
+
+fn testCount(list: anytype) usize {
+    var n: usize = 0;
+    var it = list.head;
+    while (it) |c| : (n += 1) it = if (@TypeOf(list.*) == List("ready")) c.ready.next else c.starved.next;
+    return n;
+}
+
+test "receive memory goes to waiting connections in order, waking only those that fit" {
+    const loop = try Loop.init(std.testing.allocator, .{ .buffer_size = 16 << 10, .max_receive_buffer_bytes = 100 << 10 });
+    defer loop.deinit();
+    var conns: [4]Connection = @splat(testConn());
+    const a = &conns[0];
+    const b = &conns[1];
+    const c = &conns[2];
+    const d = &conns[3];
+    // Another connection holds 30 KiB; three each need 40 KiB.
+    loop.rx_bytes = 30 << 10;
+    try std.testing.expect(loop.admitRx(a, 40 << 10));
+    loop.rx_bytes += 40 << 10;
+    try std.testing.expect(!loop.admitRx(b, 40 << 10));
+    try std.testing.expect(!loop.admitRx(c, 40 << 10));
+    try std.testing.expectEqual(@as(usize, 2), testCount(&loop.starved));
+
+    // 30 KiB are released: only b fits, and its memory is set aside.
+    loop.rx_bytes -= 30 << 10;
+    loop.wakeStarved();
+    try std.testing.expectEqual(@as(usize, 1), testCount(&loop.ready));
+    try std.testing.expect(loop.ready.head == b);
+    try std.testing.expectEqual(@as(usize, 40 << 10), loop.rx_reserved);
+
+    // Room for d, but c waits first, and b's reservation is not d's.
+    try std.testing.expect(!loop.admitRx(d, 1 << 10));
+    try std.testing.expect(loop.starved.head == c and loop.starved.tail == d);
+    // b uses what was set aside for it.
+    try std.testing.expect(loop.admitRx(b, 40 << 10));
+    try std.testing.expectEqual(@as(usize, 0), loop.rx_reserved);
+    loop.rx_bytes += 40 << 10;
+    _ = loop.ready.pop();
+
+    // a releases its 40 KiB: now both c and d fit.
+    loop.rx_bytes -= 40 << 10;
+    loop.wakeStarved();
+    try std.testing.expect(loop.ready.head == c and loop.ready.tail == d);
+    try std.testing.expectEqual(@as(usize, 41 << 10), loop.rx_reserved);
+    while (loop.ready.pop()) |x| loop.dropRxClaims(x);
+
+    // c needs 50 KiB, d 30 KiB; only c fits. Woken but not reading, c
+    // gives its memory back, and d is woken in its place.
+    loop.rx_bytes += 30 << 10;
+    try std.testing.expect(!loop.admitRx(c, 50 << 10) and !loop.admitRx(d, 30 << 10));
+    loop.rx_bytes -= 30 << 10;
+    loop.wakeStarved();
+    try std.testing.expect(loop.ready.head == c and loop.ready.tail == c and loop.starved.head == d);
+    _ = loop.ready.pop();
+    loop.dropRxClaims(c);
+    loop.wakeStarved();
+    try std.testing.expect(loop.ready.head == d and loop.starved.head == null);
+    _ = loop.ready.pop();
+    loop.dropRxClaims(d);
+    try std.testing.expectEqual(@as(usize, 0), loop.rx_reserved);
+}
+
+test "receiving cannot deadlock when starved connections hold all the memory" {
+    const loop = try Loop.init(std.testing.allocator, .{ .buffer_size = 16 << 10, .max_receive_buffer_bytes = 32 << 10 });
+    defer loop.deinit();
+    var pool_mem: [2][16 << 10]u8 = undefined;
+    var conns: [2]Connection = @splat(testConn());
+    // Each holds a full pooled buffer and needs 48 KiB more for its frame.
+    for (&conns, &pool_mem) |*x, *m| {
+        x.rx.mem = m;
+        loop.rx_bytes += m.len;
+        try std.testing.expect(!loop.admitRx(x, 48 << 10));
+    }
+    try std.testing.expectEqual(loop.rx_bytes, loop.rx_starved);
+    // Nothing else holds memory, so the first may exceed the budget; the
+    // second waits for it.
+    loop.wakeStarved();
+    try std.testing.expect(loop.ready.head == &conns[0] and loop.ready.tail == &conns[0]);
+    try std.testing.expect(loop.starved.head == &conns[1]);
+    try std.testing.expect(loop.admitRx(&conns[0], 48 << 10));
+    _ = loop.ready.pop();
+    for (&conns) |*x| {
+        loop.dropRxClaims(x);
+        loop.rx_bytes -= x.rx.mem.len;
+        x.rx.mem = &.{};
+    }
 }
