@@ -480,3 +480,25 @@ test "a paused connection whose peer hung up is closed after the idle timeout" {
     try std.testing.expect(util.now() - t1 >= 150 * std.time.ns_per_ms);
     try std.testing.expectEqual(@as(usize, 0), seen.messages.items.len);
 }
+
+test "a peer that floods PINGs without reading cannot grow the send queue" {
+    const f = try Fixture.init(.{}, .{});
+    defer f.deinit();
+    echo = false;
+    const r = try f.open();
+    defer r.deinit();
+    while (seen.opened.items.len == 0) Raw.drive(f.loop);
+    const conn = seen.opened.items[0];
+    var pings: [64 * 12]u8 = undefined;
+    for (0..64) |i| _ = Raw.frameBytes(pings[i * 12 ..][0..12], .ping, &@as([8]u8, @splat(@intCast(i))));
+    // Enough polls, each answering a PING, to fill the socket buffers many
+    // times over with PONGs.
+    var max_queued: u32 = 0;
+    for (0..40_000) |_| {
+        _ = std.os.linux.sendto(r.fd, &pings, pings.len, std.os.linux.MSG.NOSIGNAL, null, 0);
+        Raw.drive(f.loop);
+        max_queued = @max(max_queued, f.loop.queued(conn) orelse break);
+    }
+    try std.testing.expectEqual(@as(usize, 0), seen.closed.items.len);
+    try std.testing.expect(max_queued <= 4096 + 64);
+}

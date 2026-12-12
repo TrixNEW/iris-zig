@@ -314,6 +314,8 @@ const Connection = struct {
     tx_prefix: u32 = 0,
     /// Bytes of the frame at the front of `tx` not yet written.
     tx_frame_left: u32 = 0,
+    /// Bytes of control frames in `tx`, bounded by `max_control_queued`.
+    tx_control: u32 = 0,
     tx_frame_data: bool = false,
     /// Plaintext length of a TLS write that must be retried unchanged.
     tls_inflight: u32 = 0,
@@ -429,6 +431,11 @@ const frame_work_per_turn = 64;
 const ack_batch = 32;
 /// A quiet connection reports consumed messages at most this often.
 const ack_interval_ns = std.time.ns_per_s;
+/// PONGs and ACKs are not queued past this many control bytes waiting to be
+/// written, so a peer that sends PINGs (or messages) but reads little cannot
+/// grow the send queue past the watermark. Skipped ACKs are sent later
+/// (they are cumulative); skipped PONGs are not owed.
+const max_control_queued = 4096;
 /// Pause before retrying accept after descriptor or memory exhaustion.
 const accept_backoff_ns = 100 * std.time.ns_per_ms;
 /// Sweep work per `poll`: checking a connection costs 1; queueing a frame
@@ -1859,6 +1866,7 @@ fn appendControl(loop: *Loop, c: *Connection, t: frame.Type, payload: []const u8
         loop.fail(c, .out_of_memory);
         return false;
     };
+    c.tx_control += @intCast(n);
     loop.stats.send_queue_bytes += n;
     return true;
 }
@@ -1871,11 +1879,11 @@ fn flushConn(loop: *Loop, c: *Connection) void {
     if (c.state == .open or c.state == .closing) {
         if (c.pong) |p| {
             c.pong = null;
-            if (!c.close_queued and !loop.appendControl(c, .pong, &p)) return;
+            if (!c.close_queued and c.tx_control < max_control_queued and !loop.appendControl(c, .pong, &p)) return;
         }
         const ack_due = c.delivery.received != c.ack_sent and
             (c.delivery.received - c.ack_sent >= ack_batch or c.state == .closing or c.tx.len() > 0);
-        if (ack_due and !c.close_queued) {
+        if (ack_due and !c.close_queued and c.tx_control < max_control_queued) {
             var v: [8]u8 = undefined;
             std.mem.writeInt(u64, &v, c.delivery.received, .big);
             if (!loop.appendControl(c, .ack, &v)) return;
@@ -1965,6 +1973,7 @@ fn consumeTx(loop: *Loop, c: *Connection, n: u32) void {
             c.tx_frame_data = h[0] == @backingInt(frame.Type.data);
         }
         const take = @min(left, c.tx_frame_left);
+        if (!c.tx_frame_data) c.tx_control -= take;
         c.tx_frame_left -= take;
         left -= take;
         pos += take;
@@ -2102,7 +2111,7 @@ fn sweep(loop: *Loop) void {
                         c.ping_out = true;
                         loop.dirty.push(c);
                     }
-                    if (c.delivery.received != c.ack_sent and now - c.unacked_since >= ack_interval_ns) {
+                    if (c.delivery.received != c.ack_sent and now - c.unacked_since >= ack_interval_ns and c.tx_control < max_control_queued) {
                         var v: [8]u8 = undefined;
                         std.mem.writeInt(u64, &v, c.delivery.received, .big);
                         budget -|= sweep_write_cost;
