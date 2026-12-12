@@ -228,7 +228,7 @@ int iris_connect_tcp(iris_loop *loop, const char *host, uint16_t port, iris_tls 
                      uint32_t flags, const iris_conn_options *options, uint64_t user,
                      iris_conn *out);
 
-/* Queues one message (copied). On success *seq (if non-NULL) receives its
+/* Queues one message; the caller keeps its buffer. On success *seq (if non-NULL) receives its
  * sequence number. IRIS_E_WOULD_BLOCK: retry after an IRIS_EVENT_WRITABLE. */
 int iris_send(iris_loop *loop, iris_conn conn, const void *data, size_t len, uint64_t *seq);
 

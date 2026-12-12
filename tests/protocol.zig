@@ -533,3 +533,33 @@ test "large sends are written directly and only the unwritten rest is queued" {
     try std.testing.expectEqual(@as(u64, 2), f.loop.delivery(conn).?.transmitted);
     try std.testing.expectEqual(@as(usize, 0), seen.closed.items.len);
 }
+
+var direct_send_failed = false;
+
+fn echoAfterHangup(loop: *iris.Loop, ev: iris.Event) void {
+    if (ev == .message) {
+        if (loop.send(ev.message.conn, ev.message.data)) |_| {} else |err| direct_send_failed = err == error.Closed;
+    }
+    seen.record(ev) catch @panic("oom");
+}
+
+test "a direct send that fails closes the connection and leaves the message readable" {
+    const f = try Fixture.init(.{}, .{});
+    defer f.deinit();
+    Raw.on_event = echoAfterHangup;
+    direct_send_failed = false;
+    const r = try f.open();
+    const buf = try gpa.alloc(u8, frame.header_len + (20 << 10));
+    defer gpa.free(buf);
+    const payload = buf[frame.header_len..];
+    for (payload, 0..) |*b, i| b.* = @truncate(i);
+    frame.writeHeader(buf[0..frame.header_len], .data, @intCast(payload.len));
+    try r.write(f.loop, buf);
+    r.deinit();
+    const deadline = util.now() + 3 * std.time.ns_per_s;
+    while (f.lastClose() == null and util.now() < deadline) Raw.drive(f.loop);
+    try std.testing.expect(direct_send_failed);
+    try std.testing.expectEqual(@as(?iris.CloseReason, .reset), f.lastClose());
+    try std.testing.expectEqual(@as(usize, 1), seen.closed.items.len);
+    try std.testing.expectEqualSlices(u8, payload, seen.messages.items[0].data);
+}

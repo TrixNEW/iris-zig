@@ -46,7 +46,7 @@ while (running) {
 | `listen(ListenOptions) !Listener` | Unix path, TCP address, or inherited socket |
 | `closeListener`, `listenerFd`, `listenerAddress` | listener management |
 | `connect(ConnectOptions) !Conn` | result arrives as `opened` or `closed` |
-| `send(conn, data) !u64` | copy one message into the send queue; returns its sequence number |
+| `send(conn, data) !u64` | queue one message, copying what is not written at once; returns its sequence number |
 | `close(conn, .graceful / .abort)` | a `closed` event always follows |
 | `setPaused(conn, bool)` | stop/resume delivery and reading |
 | `setUser(conn, u64)` | user value reported with events |
