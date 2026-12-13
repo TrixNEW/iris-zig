@@ -257,7 +257,12 @@ pub const Session = struct {
     ssl: c.mbedtls_ssl_context,
     ctx: *Context,
     fd: sys.fd_t,
-    /// Set when the socket returned EAGAIN on write.
+    // Mbed TLS requests the five-byte header separately from the record.
+    // Read small records in one syscall, charging only bytes handed to TLS.
+    ahead: [512]u8 = undefined,
+    head: u16 = 0,
+    tail: u16 = 0,
+    /// Remaining BIO callbacks before yielding this read.
     read_budget: ?u8 = null,
     /// Errno or end of stream seen by the BIO, for diagnostics.
     transport_errno: linux.E = .SUCCESS,
@@ -329,7 +334,7 @@ pub const Session = struct {
 
     /// Whether decrypted or buffered input remains without socket readiness.
     pub fn pending(s: *Session) bool {
-        return c.mbedtls_ssl_check_pending(&s.ssl) != 0;
+        return s.head < s.tail or c.mbedtls_ssl_check_pending(&s.ssl) != 0;
     }
 
     pub const KeyUsage = enum { ok, rekey, exhausted };
@@ -400,20 +405,35 @@ pub const Session = struct {
             if (remaining.* == 0) return c.MBEDTLS_ERR_SSL_WANT_READ;
             remaining.* -= 1;
         }
-        return switch (sys.read(s.fd, buf[0..@min(len, std.math.maxInt(c_int))])) {
-            .ok => |n| if (n == 0) blk: {
+        const out = buf[0..@min(len, std.math.maxInt(c_int))];
+        var n: usize = 0;
+        if (s.head == s.tail) {
+            const prefetch = s.read_budget != null and out.len == 5;
+            n = switch (sys.read(s.fd, if (prefetch) &s.ahead else out)) {
+                .ok => |size| size,
+                .err => |e| {
+                    if (e == .AGAIN) return c.MBEDTLS_ERR_SSL_WANT_READ;
+                    s.transport_errno = e;
+                    return bio_recv_failed;
+                },
+            };
+            if (n == 0) {
                 s.eof = true;
-                break :blk bio_recv_failed;
-            } else blk: {
-                s.countIn(buf[0..n]);
-                if (s.blocks_in >= key_limit_blocks) return c.MBEDTLS_ERR_SSL_INVALID_RECORD;
-                break :blk @intCast(n);
-            },
-            .err => |e| if (e == .AGAIN) c.MBEDTLS_ERR_SSL_WANT_READ else blk: {
-                s.transport_errno = e;
-                break :blk bio_recv_failed;
-            },
-        };
+                return bio_recv_failed;
+            }
+            if (prefetch) {
+                s.head = 0;
+                s.tail = @intCast(n);
+            }
+        }
+        if (s.head < s.tail) {
+            n = @min(out.len, s.tail - s.head);
+            @memcpy(out[0..n], s.ahead[s.head..][0..n]);
+            s.head += @intCast(n);
+        }
+        s.countIn(out[0..n]);
+        if (s.blocks_in >= key_limit_blocks) return c.MBEDTLS_ERR_SSL_INVALID_RECORD;
+        return @intCast(n);
     }
 };
 
@@ -448,6 +468,30 @@ test "the TLS receive callback yields without consuming input and enforces the h
     s.read_budget = 1;
     try std.testing.expectEqual(c.MBEDTLS_ERR_SSL_INVALID_RECORD, Session.bioRecv(&s, &buf, buf.len));
     try std.testing.expectEqual(key_limit_blocks, s.blocks_in);
+}
+
+test "TLS read-ahead preserves callback limits and charges each record once" {
+    var fds: [2]sys.fd_t = undefined;
+    if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK, 0, &fds)) != .SUCCESS) return error.SystemResources;
+    defer for (fds) |fd| sys.close(fd);
+    var s: Session = .{ .ssl = undefined, .ctx = undefined, .fd = fds[0], .read_budget = 1 };
+    const record = [_]u8{ 23, 3, 3, 0, 17 } ++ @as([17]u8, @splat(42));
+    const wire = record ++ record;
+    try std.testing.expectEqual(wire.len, linux.write(fds[1], &wire, wire.len));
+    var buf: [wire.len]u8 = undefined;
+    try std.testing.expectEqual(5, Session.bioRecv(&s, &buf, 5));
+    try std.testing.expect(s.head < s.tail);
+    try std.testing.expect(s.pending());
+    try std.testing.expectEqual(2, s.blocks_in);
+    try std.testing.expectEqual(c.MBEDTLS_ERR_SSL_WANT_READ, Session.bioRecv(&s, buf[5..].ptr, 17));
+    s.read_budget = 4;
+    try std.testing.expectEqual(17, Session.bioRecv(&s, buf[5..].ptr, 17));
+    try std.testing.expectEqual(2, s.blocks_in);
+    try std.testing.expectEqual(5, Session.bioRecv(&s, buf[22..].ptr, 5));
+    try std.testing.expectEqual(17, Session.bioRecv(&s, buf[27..].ptr, 17));
+    try std.testing.expectEqualSlices(u8, &wire, &buf);
+    try std.testing.expectEqual(4, s.blocks_in);
+    try std.testing.expectEqual(c.MBEDTLS_ERR_SSL_WANT_READ, Session.bioRecv(&s, &buf, 5));
 }
 
 test "incoming key usage is counted from record framing, however it is split" {

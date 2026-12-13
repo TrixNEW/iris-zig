@@ -124,7 +124,14 @@ pub fn sendv(fd: fd_t, iov: []const iovec_const) Result(usize) {
 }
 
 pub fn send(fd: fd_t, buf: []const u8) Result(usize) {
-    return sendv(fd, &.{.{ .base = buf.ptr, .len = buf.len }});
+    while (true) {
+        const r = classify(linux.sendto(fd, buf.ptr, buf.len, linux.MSG.NOSIGNAL, null, 0));
+        switch (r) {
+            .err => |e| if (e == .INTR) continue,
+            .ok => {},
+        }
+        return r;
+    }
 }
 
 pub fn shutdown(fd: fd_t, how: i32) void {
