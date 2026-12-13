@@ -165,9 +165,11 @@ Each connection has a send queue with a high and a low watermark
 - A peer that stops reading cannot hold memory forever: if queued data
   makes no progress for `write_timeout_ms` the connection is closed.
 
-Buffers come from a pool of fixed-size chunks (`buffer_size`, 16 KiB);
-larger messages get dedicated buffers that are freed once empty. Idle
-connections hold no buffers.
+Buffers come from a pool of fixed-size chunks (`buffer_size`). The default
+fits a 16 KiB payload plus 16 bytes for DATA framing and an ACK. A receive
+budget of 16384 to 16399 bytes keeps the previous 16 KiB default. Larger
+messages get dedicated buffers that are freed once empty. Idle connections
+hold no buffers.
 
 ## Deadlines
 

@@ -31,7 +31,8 @@ pub const Options = struct {
     /// Events `next` returns per `poll`, bounding the work one iteration
     /// does before timers and new readiness are looked at again.
     max_events_per_poll: u32 = 4096,
-    buffer_size: u32 = 16 << 10,
+    /// One TLS plaintext record of payload, its DATA header and a cumulative ACK.
+    buffer_size: u32 = (16 << 10) + 2 * frame.header_len + frame.ack_len,
     pooled_buffers: u32 = 1024,
     /// Bytes queued for sending across all connections before every send
     /// is refused with `error.WouldBlock`.
@@ -453,7 +454,11 @@ rx_reserved: usize = 0,
 listeners_paused: bool = false,
 stats: Stats = .{},
 
-pub fn init(gpa: Allocator, options: Options) InitError!*Loop {
+pub fn init(gpa: Allocator, opts: Options) InitError!*Loop {
+    var options = opts;
+    // Keep the original 16 KiB default for tight receive budgets.
+    if (options.buffer_size == (Options{}).buffer_size and options.max_receive_buffer_bytes < options.buffer_size)
+        options.buffer_size = 16 << 10;
     try options.validate();
     var seed: [8]u8 = undefined;
     if (!sys.getrandom(&seed)) return error.SystemResources;
@@ -2217,6 +2222,25 @@ fn testSocket(loop: *Loop) !*Connection {
     };
     errdefer sys.close(fd);
     return loop.create(fd, .unix, .{}, null, 0);
+}
+
+test "the default pool still fits a 16 KiB receive budget" {
+    const loop = try Loop.init(std.testing.allocator, .{ .max_receive_buffer_bytes = 16 << 10 });
+    defer loop.deinit();
+    try std.testing.expectEqual(16 << 10, loop.pool.chunk);
+}
+
+test "the default pool fits a full record of payload and its ACK" {
+    const loop = try Loop.init(std.testing.allocator, .{});
+    defer loop.deinit();
+    const c = try testSocket(loop);
+    c.state = .open;
+    c.peer_max = frame.max_payload;
+    c.delivery.received = 1;
+    _ = try loop.send(@fromBackingInt(c.handle), &@as([16 << 10]u8, @splat(42)));
+    loop.flush();
+    try std.testing.expectEqual(loop.pool.chunk, c.tx.mem.len);
+    try std.testing.expectEqual(c.delivery.received, c.ack_sent);
 }
 
 test "retained send capacity applies backpressure until the buffer is released" {
