@@ -106,7 +106,8 @@ different threads; everything else belongs to one loop.
   outlive the call.
 - `send` copies the message into the connection's send queue, except that a
   message of 16 KiB or more for an idle plaintext socket is written straight
-  from the caller's buffer and only the part the kernel refuses is copied.
+  from the caller's buffer. A pending ACK follows the payload in the same
+  vectored write. Only the unsent bytes need queue storage.
   Either way the caller keeps ownership of its buffer.
 - A `message` event's `data` borrows the loop's receive buffer and is valid
   until the next `next` or `poll` call. Copy it to keep it.

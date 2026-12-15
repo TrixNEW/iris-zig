@@ -1256,8 +1256,19 @@ fn sendDirect(loop: *Loop, c: *Connection, data: []const u8) SendError!u64 {
     const total: u32 = frame.header_len + @as(u32, @intCast(data.len));
     var hdr: [frame.header_len]u8 = undefined;
     frame.writeHeader(&hdr, .data, @intCast(data.len));
+    var ack: [frame.header_len + frame.ack_len]u8 = undefined;
+    const acknowledge = c.delivery.received != c.ack_sent;
+    if (acknowledge) {
+        frame.writeHeader(ack[0..frame.header_len], .ack, frame.ack_len);
+        std.mem.writeInt(u64, ack[frame.header_len..], c.delivery.received, .big);
+    }
+    const parts = [_]sys.iovec_const{
+        .{ .base = &hdr, .len = hdr.len },
+        .{ .base = data.ptr, .len = data.len },
+        .{ .base = &ack, .len = ack.len },
+    };
     var sent: u32 = 0;
-    switch (sys.sendv(c.fd, &.{ .{ .base = &hdr, .len = hdr.len }, .{ .base = data.ptr, .len = data.len } })) {
+    switch (sys.sendv(c.fd, if (acknowledge) &parts else parts[0..2])) {
         .ok => |n| sent = @intCast(n),
         .err => |e| if (e == .AGAIN) {
             c.writable = false;
@@ -1290,9 +1301,19 @@ fn sendDirect(loop: *Loop, c: *Connection, data: []const u8) SendError!u64 {
     loop.stats.bytes_sent += sent;
     loop.stats.messages_sent += 1;
     c.delivery.accepted += 1;
-    // An ACK allocation failure snapshots delivery in the closed event.
-    if (sent == total and c.delivery.received != c.ack_sent and loop.queueAck(c)) loop.dirty.push(c);
+    if (sent >= total and acknowledge) loop.finishDirectAck(c, ack[sent - total ..]);
     return c.delivery.accepted;
+}
+
+fn finishDirectAck(loop: *Loop, c: *Connection, remaining: []const u8) void {
+    if (remaining.len != 0) {
+        if (!loop.appendControlBytes(c, remaining)) return;
+        // A short send may have split the ACK inside its header.
+        c.tx_frame_left = @intCast(remaining.len);
+        c.tx_frame_data = false;
+        loop.dirty.push(c);
+    }
+    c.ack_sent = c.delivery.received;
 }
 
 pub fn flush(loop: *Loop) void {
@@ -1857,14 +1878,17 @@ fn appendControl(loop: *Loop, c: *Connection, t: frame.Type, payload: []const u8
     var bytes: [frame.header_len + 8]u8 = undefined;
     frame.writeHeader(bytes[0..frame.header_len], t, @intCast(payload.len));
     @memcpy(bytes[frame.header_len..][0..payload.len], payload);
-    const n = frame.header_len + payload.len;
+    return loop.appendControlBytes(c, bytes[0 .. frame.header_len + payload.len]);
+}
+
+fn appendControlBytes(loop: *Loop, c: *Connection, bytes: []const u8) bool {
     if (c.tx.len() == 0) startWriteClock(c);
-    c.tx.append(&loop.pool, bytes[0..n]) catch {
+    c.tx.append(&loop.pool, bytes) catch {
         loop.fail(c, .out_of_memory);
         return false;
     };
-    c.tx_control += @intCast(n);
-    loop.stats.send_queue_bytes += n;
+    c.tx_control += @intCast(bytes.len);
+    loop.stats.send_queue_bytes += bytes.len;
     return true;
 }
 
@@ -2245,6 +2269,43 @@ test "the default pool fits a full record of payload and its ACK" {
     loop.flush();
     try std.testing.expectEqual(loop.pool.chunk, c.tx.mem.len);
     try std.testing.expectEqual(c.delivery.received, c.ack_sent);
+}
+
+test "a short direct ACK preserves the following frame and delivery counts" {
+    const loop = try Loop.init(std.testing.allocator, .{});
+    defer loop.deinit();
+    const c = try testSocket(loop);
+    c.state = .open;
+    c.peer_max = frame.max_payload;
+    const ack = [_]u8{ 3, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 1 };
+    for (0..ack.len) |split| {
+        c.delivery.received += 1;
+        loop.finishDirectAck(c, ack[split..]);
+        try std.testing.expectEqualSlices(u8, ack[split..], c.tx.data());
+        const seq = try loop.send(@fromBackingInt(c.handle), "next");
+        loop.consumeTx(c, 1);
+        loop.consumeTx(c, c.tx.len());
+        try std.testing.expectEqual(seq, c.delivery.transmitted);
+        try std.testing.expectEqual(0, c.tx_control);
+        try std.testing.expectEqual(0, loop.stats.send_queue_bytes);
+    }
+}
+
+test "allocation failure after a partial ACK reports the transmitted reply" {
+    const loop = try Loop.init(std.testing.allocator, .{});
+    defer loop.deinit();
+    const c = try testSocket(loop);
+    c.state = .open;
+    c.announced = true;
+    c.delivery = .{ .accepted = 1, .transmitted = 1, .received = 1 };
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    loop.pool.gpa = failing.allocator();
+    defer loop.pool.gpa = std.testing.allocator;
+    loop.finishDirectAck(c, "\x01");
+    const closed = loop.next().?.closed;
+    try std.testing.expectEqual(CloseReason.out_of_memory, closed.reason);
+    try std.testing.expectEqual(1, closed.delivery.accepted);
+    try std.testing.expectEqual(1, closed.delivery.transmitted);
 }
 
 test "queued closes respect the poll budget and preserve order" {

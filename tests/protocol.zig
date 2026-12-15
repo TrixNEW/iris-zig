@@ -595,7 +595,7 @@ test "a direct send that fails closes the connection and leaves the message read
     try std.testing.expectEqualSlices(u8, payload, seen.messages.items[0].data);
 }
 
-test "a direct reply is accounted for even if allocating the ACK fails" {
+test "a direct reply and its ACK need no queue allocation" {
     const f = try Fixture.init(.{ .pooled_buffers = 0 }, .{});
     defer f.deinit();
     echo = false;
@@ -607,11 +607,12 @@ test "a direct reply is accounted for even if allocating the ACK fails" {
     f.loop.pool.gpa = failing.allocator();
     defer f.loop.pool.gpa = gpa;
     const reply: [16 << 10]u8 = @splat(7);
-    const seq = try f.loop.send(seen.opened.items[0], &reply);
-    const closed = f.loop.next().?.closed;
-    try std.testing.expectEqual(iris.CloseReason.out_of_memory, closed.reason);
-    try std.testing.expectEqual(seq, closed.delivery.accepted);
-    try std.testing.expectEqual(seq, closed.delivery.transmitted);
+    const conn = seen.opened.items[0];
+    const seq = try f.loop.send(conn, &reply);
+    const delivery = f.loop.delivery(conn).?;
+    try std.testing.expectEqual(seq, delivery.accepted);
+    try std.testing.expectEqual(seq, delivery.transmitted);
+    try std.testing.expectEqual(0, f.loop.queued(conn).?);
 }
 
 test "a reply written directly is followed by the pending ACK without waiting for the sweep" {
@@ -630,7 +631,6 @@ test "a reply written directly is followed by the pending ACK without waiting fo
     @memset(reply, 7);
     const start = util.now();
     _ = try f.loop.send(conn, reply);
-    try std.testing.expectEqual(@as(?u32, frame.header_len + 8), f.loop.queued(conn));
     const buf = try gpa.alloc(u8, reply.len);
     defer gpa.free(buf);
     try std.testing.expectEqualSlices(u8, reply, try r.readData(f.loop, buf));
