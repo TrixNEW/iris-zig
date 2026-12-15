@@ -439,6 +439,7 @@ current: ?struct { conn: *Connection, len: u32 } = null,
 /// The connection whose `closed` event was returned last.
 retiring: ?*Connection = null,
 budget: u32 = 0,
+events_left: u32,
 handshake_budget: u32 = 0,
 now: i64,
 next_sweep: i64 = std.math.maxInt(i64),
@@ -480,6 +481,7 @@ pub fn init(gpa: Allocator, opts: Options) InitError!*Loop {
     loop.* = .{
         .gpa = gpa,
         .options = options,
+        .events_left = options.max_events_per_poll,
         .epfd = epfd,
         .wakefd = wakefd,
         .pool = try .init(gpa, @max(options.buffer_size, frame.preface_len + frame.header_len + 64), options.pooled_buffers),
@@ -1378,6 +1380,7 @@ pub fn poll(loop: *Loop, timeout_ms: i32) void {
     loop.stats.polls += 1;
     loop.flushDirty();
     loop.budget = loop.options.max_events_per_poll;
+    loop.events_left = loop.options.max_events_per_poll;
     loop.handshake_budget = loop.options.handshakes_per_poll;
     while (loop.deferred.pop()) |c| loop.ready.push(c);
 
@@ -1514,7 +1517,8 @@ fn wakeStarved(loop: *Loop) void {
 pub fn next(loop: *Loop) ?Event {
     loop.retire();
     while (true) {
-        if (loop.event_head < loop.events.items.len) {
+        if (loop.events_left != 0 and loop.event_head < loop.events.items.len) {
+            loop.events_left -= 1;
             const ev = loop.events.items[loop.event_head];
             loop.event_head += 1;
             if (loop.event_head == loop.events.items.len) {
@@ -1530,7 +1534,7 @@ pub fn next(loop: *Loop) ?Event {
             }
             return ev;
         }
-        if (loop.budget == 0) {
+        if (loop.budget == 0 or loop.events_left == 0) {
             if (loop.active) |c| {
                 loop.active = null;
                 c.turn = 0;
@@ -1538,13 +1542,14 @@ pub fn next(loop: *Loop) ?Event {
             }
             // Leftover work: make the epoll descriptor readable so loops
             // embedded elsewhere come back promptly.
-            if (loop.ready.head != null or loop.deferred.head != null) loop.wake();
+            if (loop.ready.head != null or loop.deferred.head != null or loop.event_head < loop.events.items.len) loop.wake();
             return null;
         }
         const c = loop.active orelse loop.ready.pop() orelse return null;
         loop.active = c;
         loop.budget -= 1;
         if (loop.pump(c)) |ev| {
+            loop.events_left -= 1;
             c.turn += 1;
             if (c.turn >= messages_per_turn) {
                 c.turn = 0;
@@ -1682,8 +1687,7 @@ fn frames(loop: *Loop, c: *Connection) ?Event {
                 }
                 const total = frame.header_len + h.len;
                 if (h.type.isExtension()) {
-                    c.rx.consume(frame.header_len);
-                    c.rx_skip = h.len;
+                    c.rx_skip = total;
                     continue;
                 }
                 if (c.rx.len() >= total) {
@@ -2243,6 +2247,26 @@ test "the default pool fits a full record of payload and its ACK" {
     try std.testing.expectEqual(c.delivery.received, c.ack_sent);
 }
 
+test "queued closes respect the poll budget and preserve order" {
+    const loop = try Loop.init(std.testing.allocator, .{ .max_events_per_poll = 1 });
+    defer loop.deinit();
+    var handles: [2]Conn = undefined;
+    for (&handles) |*handle| {
+        const c = try testSocket(loop);
+        c.announced = true;
+        handle.* = @fromBackingInt(c.handle);
+        loop.close(handle.*, .abort);
+    }
+    loop.poll(0);
+    try std.testing.expectEqual(handles[0], loop.next().?.closed.conn);
+    try std.testing.expect(loop.next() == null);
+    try std.testing.expectEqual(0, loop.timeoutMs());
+    loop.poll(0);
+    try std.testing.expectEqual(handles[1], loop.next().?.closed.conn);
+    try std.testing.expect(loop.next() == null);
+    try std.testing.expectEqual(0, loop.connections);
+}
+
 test "retained send capacity applies backpressure until the buffer is released" {
     const loop = try Loop.init(std.testing.allocator, .{ .max_send_queue_bytes = 32 << 10 });
     defer loop.deinit();
@@ -2260,6 +2284,18 @@ test "retained send capacity applies backpressure until the buffer is released" 
     loop.flush();
     try std.testing.expectEqual(handle, loop.next().?.writable.conn);
     try std.testing.expectEqual(@as(u64, 2), try loop.send(handle, "next"));
+}
+
+test "a fragmented empty extension clears its frame deadline" {
+    const loop = try Loop.init(std.testing.allocator, .{});
+    defer loop.deinit();
+    const c = try testSocket(loop);
+    c.state = .open;
+    try c.rx.append(&loop.pool, "\x80");
+    loop.rx_bytes += c.rx.mem.len;
+    try std.testing.expect(loop.frames(c) == null and c.partial_since != 0);
+    try c.rx.append(&loop.pool, "\x00\x00\x00");
+    try std.testing.expect(loop.frames(c) == null and c.partial_since == 0);
 }
 
 test "deadlines start at the operation and a full epoll batch allows one last read" {
