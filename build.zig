@@ -50,6 +50,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit, integration and C ABI tests");
     const unit_run = b.addRunArtifact(b.addTest(.{ .root_module = iris }));
     test_step.dependOn(&unit_run.step);
+    b.step("unit-test", "Run unit tests").dependOn(&unit_run.step);
 
     const integration = b.createModule(.{
         .root_source_file = b.path("tests/root.zig"),

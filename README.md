@@ -150,6 +150,7 @@ See [benchmarks.md](docs/benchmarks.md) for methodology, latency measurements, l
 ## Development
 
 ```sh
+zig build unit-test  # Unit tests only
 zig build test
 zig build examples
 zig build interop
